@@ -1,0 +1,16 @@
+#!/bin/sh
+# powerdns-admin-flask: run the PowerDNS-Admin "flask" command line as the
+# powerdns-admin user, with the environment of the systemd service.
+#
+# Examples (as root):
+#   powerdns-admin-flask db current      show the database schema revision
+#   powerdns-admin-flask db upgrade      apply pending migrations
+#   powerdns-admin-flask check-auth-throttle
+
+set -eu
+
+if [ $# -lt 1 ]; then
+    sed -n '2,9s/^# \{0,1\}//p' "$0" >&2
+    exit 2
+fi
+exec /usr/lib/powerdns-admin/run-as-app /opt/powerdns-admin/venv/bin/flask "$@"

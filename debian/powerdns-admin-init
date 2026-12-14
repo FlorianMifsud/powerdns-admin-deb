@@ -1,0 +1,121 @@
+#!/bin/sh
+# powerdns-admin-init: create the first PowerDNS-Admin administrator.
+#
+# Creates a local account (default name "admin") with the Administrator role
+# and a random password, disables sign-up, and writes the user name and
+# password to /etc/powerdns-admin/initial-admin-password (mode 0600,
+# root:root). Does nothing when the database already has a user.
+#
+# Run automatically by the package on first installation. Run it by hand
+# after pointing the application to a new, empty MySQL/MariaDB or
+# PostgreSQL database.
+#
+# Usage:
+#   powerdns-admin-init [--username NAME] [--quiet]
+#   powerdns-admin-init --check
+#
+# Exit codes: 0 account created (or --check done), 1 error, 2 usage error,
+#             3 the database already has users (nothing changed),
+#             4 a user appeared during the run (sign-up closed, no account).
+
+set -eu
+
+CONF_DIR=/etc/powerdns-admin
+PW_FILE="$CONF_DIR/initial-admin-password"
+VENV=/opt/powerdns-admin/venv
+RUN_AS_APP=/usr/lib/powerdns-admin/run-as-app
+INIT_PY=/usr/lib/powerdns-admin/pda-init-admin.py
+
+USERNAME=admin
+QUIET=0
+CHECK=0
+
+usage() {
+    sed -n '2,20s/^# \{0,1\}//p' "$0" >&2
+    exit 2
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --username)
+            [ $# -ge 2 ] || usage
+            USERNAME="$2"; shift 2 ;;
+        --username=*)
+            USERNAME="${1#--username=}"; shift ;;
+        --quiet)  QUIET=1; shift ;;
+        --check)  CHECK=1; shift ;;
+        -h|--help) usage ;;
+        *) echo "powerdns-admin-init: unknown argument '$1'" >&2; usage ;;
+    esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "powerdns-admin-init: must be run as root" >&2
+    exit 1
+fi
+
+if [ "$CHECK" -eq 1 ]; then
+    exec "$RUN_AS_APP" "$VENV/bin/python" -I -B "$INIT_PY" --check
+fi
+
+case "$USERNAME" in
+    ''|-*|*[!A-Za-z0-9._-]*)
+        echo "powerdns-admin-init: invalid user name '$USERNAME'" >&2
+        exit 2 ;;
+esac
+
+umask 077
+
+# 32 characters from the URL-safe alphabet (24 random bytes).
+PASSWORD=$("$VENV/bin/python" -I -B -c \
+    'import secrets; print(secrets.token_urlsafe(24))')
+if ! printf '%s' "$PASSWORD" | grep -Eq '^[A-Za-z0-9_-]{32}$'; then
+    echo "powerdns-admin-init: could not generate a password" >&2
+    exit 1
+fi
+
+# Write the credentials before the account exists, so that a created
+# account always has its password on disk.
+TMP=$(mktemp "$CONF_DIR/.initial-admin-password.XXXXXX")
+trap 'rm -f "$TMP"' EXIT
+{
+    echo "# PowerDNS-Admin initial administrator account"
+    echo "# Created by powerdns-admin-init on $(date -u '+%Y-%m-%d %H:%M:%S') UTC."
+    echo "#"
+    echo "# 1. Sign in with the user name and password below."
+    echo "# 2. Change the password at once (user menu, Profile, or /user/profile)."
+    echo "#    Consider turning on two-factor authentication on the same page."
+    echo "# 3. Delete this file: rm $PW_FILE"
+    echo "#"
+    echo "# Sign-up (self-registration) is disabled. An administrator can turn it"
+    echo "# on again in Settings > Authentication."
+    echo "username: $USERNAME"
+    echo "password: $PASSWORD"
+} > "$TMP"
+chown root:root "$TMP"
+chmod 0600 "$TMP"
+
+RC=0
+printf '%s\n' "$PASSWORD" \
+    | "$RUN_AS_APP" "$VENV/bin/python" -I -B "$INIT_PY" --username "$USERNAME" \
+    || RC=$?
+PASSWORD=
+
+case "$RC" in
+    0)
+        mv -f "$TMP" "$PW_FILE"
+        if [ "$QUIET" -eq 0 ]; then
+            echo "Administrator account '$USERNAME' created, sign-up disabled."
+            echo "User name and password: $PW_FILE (readable by root only)."
+            echo "Sign in, change the password, then delete that file."
+        fi
+        ;;
+    3)
+        [ "$QUIET" -eq 1 ] || \
+            echo "The database already has users: no account created, nothing changed." >&2
+        ;;
+    *)
+        echo "powerdns-admin-init: no account created (exit code $RC)" >&2
+        ;;
+esac
+exit "$RC"

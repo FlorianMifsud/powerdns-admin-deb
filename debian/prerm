@@ -1,0 +1,26 @@
+#!/bin/sh
+# prerm for powerdns-admin
+#
+# Stop the service before the files are removed or replaced. On upgrade the
+# new postinst migrates the database first and then restarts the service,
+# so the old code never runs against a newer schema.
+
+set -e
+
+UNIT=powerdns-admin.service
+
+case "$1" in
+    remove|upgrade|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            deb-systemd-invoke stop "$UNIT" >/dev/null || true
+        fi
+        ;;
+    failed-upgrade)
+        ;;
+    *)
+        echo "prerm called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

@@ -1,0 +1,76 @@
+[Unit]
+Description=PowerDNS-Admin web interface (gunicorn)
+Documentation=file:///usr/share/doc/powerdns-admin/README.Debian
+Documentation=https://github.com/PowerDNS-Admin/PowerDNS-Admin
+After=network-online.target mariadb.service mysql.service postgresql.service
+Wants=network-online.target
+
+[Service]
+# gunicorn sends READY=1 to systemd once the arbiter has booted
+# (same choice as upstream docs/wiki/web-server/Running-PowerDNS-Admin-with-Systemd-Gunicorn-and-Nginx.md).
+Type=notify
+NotifyAccess=main
+KillMode=mixed
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+User=powerdns-admin
+Group=powerdns-admin
+WorkingDirectory=/opt/powerdns-admin
+
+# Application settings. FLASK_CONF is read by powerdnsadmin/__init__.py,
+# POWERDNSADMIN_ASSETS_PREBUILT=1 disables runtime asset rebuilding (the
+# node_modules sources are not shipped), GUNICORN_LOGLEVEL routes the
+# application logger to gunicorn's handlers (journald via stderr).
+Environment=FLASK_APP=powerdnsadmin/__init__.py
+Environment=FLASK_CONF=/etc/powerdns-admin/config.py
+Environment=POWERDNSADMIN_ASSETS_PREBUILT=1
+Environment=GUNICORN_LOGLEVEL=info
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=LANG=C.UTF-8
+# SECRET_KEY, SALT and optional DATABASE_* variables.
+EnvironmentFile=/etc/powerdns-admin/secrets.env
+
+# Same steps as upstream docker/production/entrypoint.sh before gunicorn:
+# apply database migrations, then check the authentication throttle table.
+ExecStartPre=/opt/powerdns-admin/venv/bin/flask db upgrade
+ExecStartPre=/opt/powerdns-admin/venv/bin/flask check-auth-throttle
+# The listen address (127.0.0.1:9191 by default) is set in gunicorn.conf.py.
+ExecStart=/opt/powerdns-admin/venv/bin/gunicorn --config /etc/powerdns-admin/gunicorn.conf.py 'powerdnsadmin:create_app()'
+ExecReload=/bin/kill -s HUP $MAINPID
+
+StateDirectory=powerdns-admin
+StateDirectoryMode=0750
+RuntimeDirectory=powerdns-admin
+RuntimeDirectoryMode=0750
+UMask=0027
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/powerdns-admin
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

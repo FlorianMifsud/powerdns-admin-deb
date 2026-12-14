@@ -1,0 +1,247 @@
+PowerDNS-Admin for Debian and Ubuntu
+====================================
+
+This package is not an official package of the PowerDNS-Admin project.
+
+Layout
+------
+
+  /opt/powerdns-admin/              application code, prebuilt web assets
+  /opt/powerdns-admin/venv/         private Python environment (do not edit)
+  /etc/powerdns-admin/config.py     application settings (conffile)
+  /etc/powerdns-admin/gunicorn.conf.py
+                                    listen address, workers (conffile)
+  /etc/powerdns-admin/secrets.env   SECRET_KEY, SALT, optional DATABASE_*
+                                    (mode 0640, root:powerdns-admin)
+  /etc/powerdns-admin/initial-admin-password
+                                    first administrator's user name and
+                                    password (mode 0600, root:root; delete it
+                                    after the first sign-in)
+  /var/lib/powerdns-admin/pda.db    SQLite database (default)
+  powerdns-admin.service            systemd unit, runs as user powerdns-admin
+  /usr/sbin/powerdns-admin-init     creates the first administrator
+  /usr/sbin/powerdns-admin-flask    runs the "flask" command line as the
+                                    service user (db current, db upgrade...)
+  /usr/sbin/pda-import-docker-env   imports the settings of a Docker container
+
+First steps
+-----------
+
+The service is enabled and started at installation. It listens on
+127.0.0.1:9191 only.
+
+  systemctl status powerdns-admin
+  journalctl -u powerdns-admin
+
+From another machine, open an SSH tunnel and browse to http://localhost:9191:
+
+  ssh -L 9191:127.0.0.1:9191 user@server
+
+At first installation the package creates a local account "admin" with
+the Administrator role and a random password of 32 characters, and turns
+sign-up (self-registration) off. Read the credentials as root:
+
+  cat /etc/powerdns-admin/initial-admin-password
+
+Sign in, change the password in your profile (/user/profile), consider
+turning on two-factor authentication there, then delete the file:
+
+  rm /etc/powerdns-admin/initial-admin-password
+
+The password is never printed by apt and never written to a log.
+
+No account is created when the database already has users (upgrade, or a
+database imported from another installation), and nothing in such a
+database is changed.
+
+Finally, enter the URL and API key of your PowerDNS Authoritative Server in
+Settings > Server. PowerDNS-Admin needs the PowerDNS HTTP API to be enabled
+(api=yes, api-key=..., webserver=yes in pdns.conf). The package cannot
+generate this key: it must be the api-key of your PowerDNS server.
+
+Creating the first administrator by hand
+----------------------------------------
+
+After pointing PowerDNS-Admin to a new, empty MySQL/MariaDB or PostgreSQL
+database, the tables are created at the next service start, but no account
+is created automatically. Run:
+
+  systemctl restart powerdns-admin      # creates the tables
+  powerdns-admin-init                   # account "admin", sign-up off
+  cat /etc/powerdns-admin/initial-admin-password
+
+"powerdns-admin-init --username NAME" chooses another name.
+"powerdns-admin-init --check" prints the number of users and administrators
+and the sign-up setting, and changes nothing. powerdns-admin-init refuses to
+run (exit code 3) when the database already has a user.
+
+Security defaults
+-----------------
+
+  Listen address    127.0.0.1:9191 only (gunicorn.conf.py). The BIND_ADDRESS
+                    and PORT settings of the application are only used by
+                    the upstream development server, not by the service.
+  SECRET_KEY, SALT  random, generated at installation (secrets.env). The
+                    application refuses to start without them.
+  Sign-up           off (SIGNUP_ENABLED = False in config.py, and stored as
+                    off in a new database). On a new database the first
+                    registered account would become Administrator.
+  First account     created with a random password, see above.
+  Login throttle    AUTH_TRUSTED_PROXIES trusts a proxy on 127.0.0.1 and ::1
+                    only, so that nginx on the same host passes the real
+                    client address. Without a local proxy you may set it to
+                    [] in config.py.
+  Cookies           HttpOnly and SameSite=Lax. The Secure flag is off by
+                    default because the service is plain HTTP on the
+                    loopback interface; turn it on behind HTTPS (see below).
+  Debug             FLASK_DEBUG is not set by the unit. Do not set it, nor
+                    SAML_DEBUG or MAIL_DEBUG, in production.
+  HTTP headers      the application sends no security headers (HSTS,
+                    X-Frame-Options...). The nginx example adds them.
+  PowerDNS API key  empty until you enter it in Settings > Server. If you
+                    prefer to keep it out of the database, put
+                    PDNS_API_URL='...' and PDNS_API_KEY='...' in
+                    secrets.env: the fields then become read-only in the
+                    web interface.
+
+Two upstream behaviours that the package does not change:
+
+  - LDAP: the application turns off TLS certificate checks for LDAP
+    connections (powerdnsadmin/models/user.py, ldap_init_conn). Use LDAP
+    only over a network you trust.
+  - With sign-up disabled, the /register address answers with an internal
+    error page (HTTP 500) instead of "not found", and the error is logged.
+    No account can be created there.
+
+Secrets
+-------
+
+/etc/powerdns-admin/secrets.env was created at installation with a random
+SECRET_KEY (32 bytes, hex) and a random bcrypt SALT. It is kept on upgrade
+and on "apt remove", and deleted on "apt purge". The application refuses to
+start when SECRET_KEY or SALT is missing or invalid.
+
+  - Changing SECRET_KEY logs every user out and invalidates outstanding
+    email-confirmation links.
+  - Changing SALT invalidates every API key and outstanding
+    email-confirmation links. User passwords do not depend on it.
+
+The file is read by systemd and by the package scripts with shell-like
+rules: one VARIABLE='value' per line, values in single quotes, no comment
+at the end of a line.
+
+Using MySQL/MariaDB or PostgreSQL
+---------------------------------
+
+Both drivers are included (mysqlclient, psycopg 3). Create an empty
+database and a user, for example with MariaDB:
+
+  CREATE DATABASE powerdnsadmin CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+  CREATE USER 'pdnsadmin'@'localhost' IDENTIFIED BY 'a long password';
+  GRANT ALL PRIVILEGES ON powerdnsadmin.* TO 'pdnsadmin'@'localhost';
+
+or with PostgreSQL:
+
+  sudo -u postgres createuser --pwprompt pdnsadmin
+  sudo -u postgres createdb --owner=pdnsadmin powerdnsadmin
+
+Then add these lines to /etc/powerdns-admin/secrets.env (they take
+precedence over the SQLite URI in config.py):
+
+  DATABASE_DRIVER='mysql'
+  DATABASE_HOST='127.0.0.1'
+  DATABASE_NAME='powerdnsadmin'
+  DATABASE_USER='pdnsadmin'
+  DATABASE_PASSWORD='a long password'
+
+Use DATABASE_DRIVER='postgresql' for PostgreSQL. DATABASE_PORT and
+DATABASE_EXTRA_PARAMS (for example 'charset=utf8mb4') are optional.
+
+Restart the service. It creates the tables on start (flask db upgrade):
+
+  systemctl restart powerdns-admin
+
+Existing data in the SQLite file is not copied. The upstream documentation
+explains a migration (docs/wiki/database-setup/Migrating-from-SQLite.md in
+the PowerDNS-Admin repository).
+
+If the database is not reachable when the service starts, the start fails
+and systemd tries again every 5 seconds (Restart=on-failure).
+
+Putting nginx in front
+----------------------
+
+An example site is in /usr/share/doc/powerdns-admin/nginx.conf.example. It
+serves /static/ from /opt/powerdns-admin/powerdnsadmin/static/, proxies the
+rest to 127.0.0.1:9191 and adds security headers (HSTS, nosniff,
+X-Frame-Options, Referrer-Policy). Once the site works over HTTPS, set in
+config.py:
+
+  SESSION_COOKIE_SECURE = True
+  CSRF_COOKIE_SECURE = True
+
+and restart the service. AUTH_TRUSTED_PROXIES already trusts a proxy on the
+same host. If the proxy runs on another machine, add its address, otherwise
+the login throttle sees every client as the proxy and a few failed logins
+can lock out everyone.
+
+What breaks over plain HTTP (for example the SSH tunnel to
+http://localhost:9191) when you harden further:
+
+  - SESSION_COOKIE_SECURE / CSRF_COOKIE_SECURE = True: browsers may refuse
+    to send the cookies back over HTTP, and sign-in then fails with an
+    expired form or a return to the login page. Some browsers make an
+    exception for http://localhost, others do not.
+  - HSTS_ENABLED = True: the application redirects every HTTP request to
+    HTTPS, so the tunnel no longer works. Prefer the HSTS header in nginx.
+
+Do not change the bind address in gunicorn.conf.py to 0.0.0.0 to reach the
+application directly: it would be served in clear text.
+
+Running the flask command by hand
+---------------------------------
+
+As root:
+
+  powerdns-admin-flask db current
+  powerdns-admin-flask db upgrade
+
+powerdns-admin-flask runs /opt/powerdns-admin/venv/bin/flask as the
+powerdns-admin user with the environment of the service (unit Environment=
+lines, then secrets.env).
+
+Migrating from Docker
+---------------------
+
+See /usr/share/doc/powerdns-admin/migrate-from-docker.md. In short: stop
+the container, import its environment with pda-import-docker-env (keeps its
+SECRET_KEY and SALT, so sessions and API keys stay valid), copy or point
+to the database, start the service, which applies the migrations, and
+delete /etc/powerdns-admin/initial-admin-password (it belongs to the
+database created at installation, not to the imported one).
+
+The package sets SIGNUP_ENABLED = False in config.py. An imported database
+in which sign-up was never saved from the web interface therefore gets
+sign-up turned off; a value saved in the database is kept.
+
+Upgrades
+--------
+
+"apt upgrade" stops the service, installs the new files, applies the new
+database migrations and starts the service again. Back up the database
+before upgrading (copy /var/lib/powerdns-admin/pda.db while the service is
+stopped, or use mysqldump / pg_dump).
+
+The private Python environment is built for one Python minor version
+(3.13 on Debian 13, 3.12 on Ubuntu 24.04). After upgrading the distribution
+to a release with another Python version, install the package built for the
+new release.
+
+Removal
+-------
+
+  apt remove powerdns-admin   keeps the database, the configuration, the
+                              secrets, initial-admin-password and the
+                              powerdns-admin user
+  apt purge powerdns-admin    deletes all of them, and the backups written
+                              by pda-import-docker-env

@@ -1,0 +1,88 @@
+#!/bin/sh
+# postrm for powerdns-admin
+#
+# remove: keep the data (/var/lib/powerdns-admin), the secrets, the
+#         configuration and the system user.
+# purge:  delete the data, the secrets, the initial administrator password
+#         file, the backups written by pda-import-docker-env, any file left
+#         in /opt/powerdns-admin and the system user and group.
+
+set -e
+
+APP_USER=powerdns-admin
+APP_GROUP=powerdns-admin
+CONF_DIR=/etc/powerdns-admin
+STATE_DIR=/var/lib/powerdns-admin
+APP_DIR=/opt/powerdns-admin
+UNIT=powerdns-admin.service
+
+case "$1" in
+    remove)
+        if [ -d /run/systemd/system ]; then
+            systemctl --system daemon-reload >/dev/null || true
+        fi
+        ;;
+
+    purge)
+        if command -v deb-systemd-helper >/dev/null 2>&1; then
+            deb-systemd-helper purge "$UNIT" >/dev/null || true
+            deb-systemd-helper unmask "$UNIT" >/dev/null || true
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl --system daemon-reload >/dev/null || true
+        fi
+
+        # Database (SQLite), self-signed SAML pair, anything the service wrote.
+        rm -rf "$STATE_DIR"
+
+        # Secrets are not a conffile: dpkg does not know about them.
+        rm -f "$CONF_DIR/secrets.env"
+        rm -f "$CONF_DIR"/.secrets.env.*
+        # Initial administrator password (powerdns-admin-init) and its
+        # temporary files.
+        rm -f "$CONF_DIR/initial-admin-password"
+        rm -f "$CONF_DIR"/.initial-admin-password.*
+        # Backups and temporary files written by pda-import-docker-env.
+        rm -f "$CONF_DIR"/secrets.env.before-docker-import.* \
+              "$CONF_DIR"/config.py.before-docker-import.* \
+              "$CONF_DIR"/.pda-import.*
+        # dpkg has already removed the conffiles; drop leftovers of
+        # conffile handling and the directory if it is now empty.
+        for _f in config.py gunicorn.conf.py; do
+            rm -f "$CONF_DIR/$_f.dpkg-old" "$CONF_DIR/$_f.dpkg-new" \
+                  "$CONF_DIR/$_f.dpkg-dist" "$CONF_DIR/$_f.ucf-old"
+        done
+        rmdir "$CONF_DIR" 2>/dev/null || true
+
+        # Files not shipped by the package (for example byte-code written by
+        # a manual run of Python as root, or custom CSS) keep the directory
+        # alive after dpkg has removed its own files.
+        rm -rf "$APP_DIR"
+
+        # System user and group.
+        if getent passwd "$APP_USER" >/dev/null; then
+            if command -v deluser >/dev/null 2>&1; then
+                deluser --quiet --system "$APP_USER" >/dev/null || true
+            else
+                userdel "$APP_USER" >/dev/null 2>&1 || true
+            fi
+        fi
+        if getent group "$APP_GROUP" >/dev/null; then
+            if command -v delgroup >/dev/null 2>&1; then
+                delgroup --quiet --system --only-if-empty "$APP_GROUP" >/dev/null || true
+            else
+                groupdel "$APP_GROUP" >/dev/null 2>&1 || true
+            fi
+        fi
+        ;;
+
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+
+    *)
+        echo "postrm called with unknown argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

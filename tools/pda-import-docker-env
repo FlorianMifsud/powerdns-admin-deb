@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+"""Import the settings of a PowerDNS-Admin Docker container into the
+powerdns-admin Debian package.
+
+Reads the environment of the container, either from an env file (the file
+given to "docker run --env-file" or "env_file:" in Compose) or from the
+JSON printed by "docker inspect CONTAINER", and writes:
+
+  /etc/powerdns-admin/secrets.env  SECRET_KEY, SALT, database settings,
+                                   passwords, keys and PDNS_ADMIN_LOG_LEVEL,
+                                   as environment variables (same code path
+                                   as in the container)
+  /etc/powerdns-admin/config.py    the other application settings, in a
+                                   block at the end of the file, converted
+                                   with the application's own rules
+
+Both files are backed up first (*.before-docker-import.<UTC time>).
+Gunicorn settings are only reported: edit /etc/powerdns-admin/gunicorn.conf.py
+by hand if you want them.
+
+With --dry-run nothing is written and secret values are masked. Secret
+values are always masked on screen.
+
+Only the Python standard library is used. When the package is installed,
+the conversion rules are read from
+/opt/powerdns-admin/powerdnsadmin/lib/settings.py; without it, every
+setting goes to secrets.env unchanged.
+
+Examples:
+  docker inspect powerdns_admin > pda.json
+  pda-import-docker-env --dry-run pda.json
+  sudo systemctl stop powerdns-admin
+  sudo pda-import-docker-env pda.json
+  sudo systemctl start powerdns-admin
+
+Exit codes: 0 done, 1 error (nothing written), 2 usage error.
+"""
+
+import argparse
+import datetime
+import grp
+import importlib.util
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from urllib.parse import urlsplit, urlunsplit
+
+sys.dont_write_bytecode = True
+
+DEFAULT_CONF_DIR = '/etc/powerdns-admin'
+DEFAULT_APP_DIR = '/opt/powerdns-admin'
+APP_GROUP = 'powerdns-admin'
+BACKUP_INFIX = '.before-docker-import.'
+BLOCK_BEGIN = '# BEGIN settings imported from Docker by pda-import-docker-env'
+BLOCK_END = '# END settings imported from Docker'
+
+# Set by the image or by Docker itself, not settings of the application
+# (docker/common/Dockerfile.app, ENV lines).
+CONTAINER_VARIABLES = {
+    'PATH', 'HOME', 'HOSTNAME', 'TERM', 'LANG', 'LC_ALL', 'LANGUAGE',
+    'DEBIAN_FRONTEND', 'FLASK_APP', 'POWERDNSADMIN_ASSETS_PREBUILT',
+    'PYTHONDONTWRITEBYTECODE', 'PYTHONUNBUFFERED', 'GPG_KEY',
+    'PYTHON_VERSION', 'PYTHON_SHA256', 'PYTHON_PIP_VERSION',
+}
+
+# Not imported on purpose.
+DROPPED = {
+    'FLASK_CONF': 'the package always uses /etc/powerdns-admin/config.py; copy '
+                  'any setting from the file mounted in the container by hand',
+    'PDA_ALLOW_INSECURE_SECRETS': 'it turns off the SECRET_KEY and SALT checks '
+                                  '(lib/deployment_secrets.py)',
+    'FLASK_DEBUG': 'debug mode must not be used in production',
+    'FLASK_ENV': 'debug mode must not be used in production',
+    'PORT': 'only used by run.py; the package listens where gunicorn.conf.py says',
+}
+
+# Read by docker/production/entrypoint.sh for gunicorn, not by the app.
+GUNICORN = {
+    'GUNICORN_WORKERS': ('workers', '4'),
+    'GUNICORN_TIMEOUT': ('timeout', '120'),
+    'GUNICORN_LOGLEVEL': ('loglevel', 'info'),
+    'BIND_ADDRESS': ('bind', '0.0.0.0:80'),
+}
+
+# Read from the environment only, so they must stay environment variables.
+#   DATABASE_*: lib/settings.py build_database_uri_from_environment()
+#   PDNS_ADMIN_LOG_LEVEL: powerdnsadmin/__init__.py, logging set-up
+ENV_ONLY = {
+    'SECRET_KEY', 'SALT', 'SQLALCHEMY_DATABASE_URI',
+    'DATABASE_DRIVER', 'DATABASE_USER', 'DATABASE_PASSWORD', 'DATABASE_HOST',
+    'DATABASE_PORT', 'DATABASE_NAME', 'DATABASE_EXTRA_PARAMS',
+    'PDNS_ADMIN_LOG_LEVEL',
+}
+DATABASE_VARIABLES = {n for n in ENV_ONLY if n.startswith('DATABASE_')}
+
+# Variables whose *_FILE content loses its trailing newline in the
+# application (lib/settings.py read_environment_value callers).
+FILE_NEWLINE_STRIPPED = {
+    'SECRET_KEY', 'SALT', 'SQLALCHEMY_DATABASE_URI',
+    'DATABASE_USER', 'DATABASE_PASSWORD', 'DATABASE_NAME',
+}
+
+SECRET_NAME_RE = re.compile(r'(PASSWORD|SECRET|TOKEN|_KEY$)')
+
+# lib/deployment_secrets.py
+PUBLISHED_SECRET_KEYS = {
+    'e951e5a1f4b94151b360f47edf596dd2', 'changeme_secret', 'a-very-secret-key',
+    'NotVerySecret', 'INSECURE-CHANGE-ME-9I0DAtfkfj5JmBkPSaHah3ECAa8Df5KK',
+}
+DEFAULT_SALT = '$2b$12$yLUMTIfl21FKJQpTkRQXCu'   # default_config.py
+SALT_RE = re.compile(r'^\$2[abxy]?\$[0-9]{2}\$[./A-Za-z0-9]{22}$')
+KEY_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+
+
+class Plan:
+    def __init__(self):
+        self.secrets = {}        # name -> value, for secrets.env
+        self.config = {}         # name -> Python value, for config.py
+        self.rows = []           # (name, destination, shown value)
+        self.warnings = []
+        self.errors = []
+        self.actions = []        # things the user must do by hand
+
+    def warn(self, msg):
+        self.warnings.append(msg)
+
+    def error(self, msg):
+        self.errors.append(msg)
+
+    def unimport(self, name, value_shown):
+        """Take back a variable already planned for secrets.env/config.py."""
+        self.secrets.pop(name, None)
+        self.config.pop(name, None)
+        self.rows = [row for row in self.rows if row[0] != name]
+        self.rows.append((name, 'not imported', value_shown))
+
+
+def masked(value):
+    if value == '':
+        return '<empty>'
+    return '<hidden, %d characters>' % len(value)
+
+
+def masked_uri(uri):
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return masked(uri)
+    if '@' not in parts.netloc:
+        return uri
+    userinfo, host = parts.netloc.rsplit('@', 1)
+    if ':' in userinfo:
+        userinfo = userinfo.split(':', 1)[0] + ':****'
+    return urlunsplit((parts.scheme, userinfo + '@' + host, parts.path,
+                       parts.query, parts.fragment))
+
+
+def is_secret(name):
+    return name in ('SECRET_KEY', 'SALT', 'DATABASE_PASSWORD') \
+        or bool(SECRET_NAME_RE.search(name))
+
+
+def shown(name, value):
+    if name == 'SQLALCHEMY_DATABASE_URI':
+        return masked_uri(value)
+    if is_secret(name):
+        return masked(value)
+    return repr(value)
+
+
+def looks_like_service_name(host):
+    """A bare name such as "mysql" is usually a Compose service name."""
+    if not host:
+        return False
+    host = host.strip('[]').lower()
+    return host != 'localhost' and '.' not in host and ':' not in host
+
+
+# ---------------------------------------------------------------------------
+# Input
+# ---------------------------------------------------------------------------
+
+def parse_input(text, plan):
+    """Return (ordered list of (name, value), docker inspect object or None)."""
+    stripped = text.lstrip()
+    if stripped.startswith('[') or stripped.startswith('{'):
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise SystemExit('pda-import-docker-env: invalid JSON: %s' % exc)
+        if isinstance(data, list):
+            if len(data) != 1:
+                raise SystemExit('pda-import-docker-env: the docker inspect '
+                                 'output must describe exactly one container '
+                                 '(found %d)' % len(data))
+            data = data[0]
+        env = ((data.get('Config') or {}).get('Env')) or []
+        pairs = []
+        for item in env:
+            if '=' not in item:
+                plan.warn('%s: no value in the container environment, skipped' % item)
+                continue
+            name, value = item.split('=', 1)
+            pairs.append((name, value))
+        return pairs, data
+
+    pairs = []
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('export '):
+            line = line[len('export '):].lstrip()
+        if '=' not in line:
+            plan.warn('line %d: %s has no value (Docker takes it from the '
+                      'host environment); skipped' % (number, line))
+            continue
+        name, value = line.split('=', 1)
+        name = name.strip()
+        value = raw.split('=', 1)[1].rstrip('\r')
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in '\'"':
+            value = value[1:-1]
+            plan.warn('line %d: quotes around the value of %s removed (Compose '
+                      'removes them; "docker run --env-file" keeps them)'
+                      % (number, name))
+        if '${' in value:
+            plan.warn('line %d: %s contains "${": Compose interpolation is not '
+                      'resolved here; prefer the "docker inspect" output'
+                      % (number, name))
+        pairs.append((name, value))
+    return pairs, None
+
+
+def resolve_file_variables(env, secret_dir, plan):
+    """Replace NAME_FILE entries by NAME when the file can be read."""
+    result = {}
+    for name, value in env.items():
+        if not name.endswith('_FILE') or name[:-5] in CONTAINER_VARIABLES:
+            result.setdefault(name, value)
+            continue
+        base = name[:-5]
+        if base in env:
+            plan.error('%s and %s are both set; the application refuses this '
+                       '(lib/settings.py read_environment_value)' % (base, name))
+            continue
+        candidates = []
+        if secret_dir:
+            candidates.append(os.path.join(secret_dir, os.path.basename(value)))
+        candidates.append(value)
+        for path in candidates:
+            if os.path.isfile(path):
+                try:
+                    with open(path, encoding='utf-8') as fh:
+                        content = fh.read()
+                except (OSError, UnicodeDecodeError) as exc:
+                    plan.error('%s: cannot read %s: %s' % (name, path, exc))
+                    break
+                if content.endswith(('\n', '\r')):
+                    content = content.rstrip('\r\n')
+                    if base not in FILE_NEWLINE_STRIPPED:
+                        plan.warn('%s: trailing newline of %s removed (the '
+                                  'container kept it for this variable)'
+                                  % (base, path))
+                result[base] = content
+                plan.rows.append((name, 'read from ' + path, ''))
+                break
+        else:
+            plan.actions.append(
+                '%s=%s: file not found on this host. Copy it out of the '
+                'container (for example "docker cp CONTAINER:%s ./secrets/") '
+                'and run again with --secret-dir ./secrets, or add %s to '
+                'secrets.env by hand.' % (name, value, value, base))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Classification
+# ---------------------------------------------------------------------------
+
+def load_app_settings(app_dir):
+    path = os.path.join(app_dir, 'powerdnsadmin', 'lib', 'settings.py')
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location('_pda_settings', path)
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:   # pragma: no cover - depends on the install
+        print('warning: cannot load %s: %s' % (path, exc), file=sys.stderr)
+        return None
+    return module.AppSettings
+
+
+def classify(env, app_settings, plan, keep_default_salt):
+    known = set()
+    if app_settings is not None:
+        known = {name.upper() for name in app_settings.defaults}
+
+    for name in sorted(env):
+        value = env[name]
+        if not KEY_RE.match(name):
+            plan.warn('%r is not a valid variable name; skipped' % name)
+            continue
+        if name in CONTAINER_VARIABLES:
+            continue
+        if name in DROPPED:
+            plan.rows.append((name, 'not imported', shown(name, value)))
+            plan.warn('%s not imported: %s' % (name, DROPPED[name]))
+            continue
+        if name in GUNICORN:
+            key, default = GUNICORN[name]
+            plan.rows.append((name, 'gunicorn.conf.py (by hand)', repr(value)))
+            continue
+        if name == 'AUTH_TRUSTED_PROXIES':
+            items = [i.strip() for i in value.split(',') if i.strip()]
+            plan.config[name] = items
+            plan.rows.append((name, 'config.py', repr(items)))
+            continue
+        if name in ENV_ONLY or is_secret(name):
+            plan.secrets[name] = value
+            plan.rows.append((name, 'secrets.env', shown(name, value)))
+            continue
+        if app_settings is None:
+            plan.secrets[name] = value
+            plan.rows.append((name, 'secrets.env', shown(name, value)))
+            continue
+        if name in known:
+            setting = name.lower()
+            try:
+                converted = app_settings.convert_type(setting, value)
+            except (ValueError, TypeError) as exc:
+                plan.error('%s: %s' % (name, exc))
+                continue
+            if app_settings.types.get(setting) is bool \
+                    and value.lower() not in ('true', 'false', '1', '0'):
+                plan.warn('%s=%r is read as %s by the application'
+                          % (name, value, converted))
+            plan.config[name] = converted
+            plan.rows.append((name, 'config.py', repr(converted)))
+            continue
+        plan.rows.append((name, 'not imported', shown(name, value)))
+        plan.warn('%s is not read from the environment by PowerDNS-Admin '
+                  '(lib/settings.py); skipped' % name)
+
+    check_secrets(env, plan, keep_default_salt)
+    check_database(env, plan)
+    check_hosts(env, plan)
+
+
+def check_secrets(env, plan, keep_default_salt):
+    key = env.get('SECRET_KEY')
+    if key is None:
+        plan.warn('no SECRET_KEY in the container environment (it may come '
+                  'from a file given with FLASK_CONF). The key generated by '
+                  'the package is kept: users sign in again, outstanding '
+                  'email-confirmation links stop working.')
+    elif len(key.strip()) < 32 or key.strip() in PUBLISHED_SECRET_KEYS:
+        plan.unimport('SECRET_KEY', masked(key))
+        plan.warn('the container SECRET_KEY is shorter than 32 characters or '
+                  'a published default; the application refuses it. The key '
+                  'generated by the package is kept.')
+
+    salt = env.get('SALT')
+    if salt is None:
+        if keep_default_salt:
+            plan.secrets['SALT'] = DEFAULT_SALT
+            plan.rows.append(('SALT', 'secrets.env', masked(DEFAULT_SALT)))
+            plan.warn('SALT set to the built-in default of the application '
+                      '(--keep-default-salt). The application logs a warning '
+                      'at start; existing API keys keep working.')
+        else:
+            plan.warn('no SALT in the container environment. Unless a FLASK_CONF '
+                      'file set it, the container used the built-in salt of '
+                      'default_config.py. Without the same SALT every existing '
+                      'API key stops working. Run again with --keep-default-salt '
+                      'to import the built-in value, or keep the generated one '
+                      'and create new API keys.')
+    elif not SALT_RE.match(salt):
+        plan.unimport('SALT', masked(salt))
+        plan.error('SALT is not a valid bcrypt salt; the application would '
+                   'refuse to start')
+    elif salt == DEFAULT_SALT:
+        plan.warn('the container uses the published SALT. It is imported so '
+                  'that API keys keep working; the application logs a warning.')
+
+
+def check_database(env, plan):
+    uri = env.get('SQLALCHEMY_DATABASE_URI')
+    driver = (env.get('DATABASE_DRIVER') or '').lower()
+    sqlite_path = None
+    if uri is not None and uri.startswith('sqlite:'):
+        sqlite_path = uri[len('sqlite:///'):].split('?', 1)[0] \
+            if uri.startswith('sqlite:///') else uri
+        plan.unimport('SQLALCHEMY_DATABASE_URI', masked_uri(uri))
+    elif uri is None and driver == 'sqlite':
+        sqlite_path = env.get('DATABASE_NAME', '')
+        for name in sorted(DATABASE_VARIABLES):
+            if name in env:
+                plan.unimport(name, shown(name, env[name]))
+    if sqlite_path is not None:
+        plan.actions.append(
+            'The container used SQLite (%s, a path inside the container). The '
+            'package keeps its own URI (/var/lib/powerdns-admin/pda.db): copy '
+            'the database file there, see the migration guide.' % sqlite_path)
+    elif uri is not None and any(n in env for n in DATABASE_VARIABLES):
+        plan.warn('both SQLALCHEMY_DATABASE_URI and DATABASE_* are set; the '
+                  'URI wins (lib/settings.py load_environment)')
+
+
+def check_hosts(env, plan):
+    host = env.get('DATABASE_HOST')
+    uri = env.get('SQLALCHEMY_DATABASE_URI') or ''
+    if not host and uri and not uri.startswith('sqlite:'):
+        try:
+            host = urlsplit(uri).hostname
+        except ValueError:
+            host = None
+    if looks_like_service_name(host):
+        plan.actions.append(
+            'The database host "%s" looks like a Docker service name, which '
+            'does not resolve outside Docker. Change DATABASE_HOST (or the '
+            'URI) in secrets.env to an address reachable from this host.'
+            % host)
+    api = env.get('PDNS_API_URL')
+    if api:
+        try:
+            api_host = urlsplit(api).hostname
+        except ValueError:
+            api_host = None
+        if looks_like_service_name(api_host):
+            plan.actions.append(
+                'PDNS_API_URL uses the host "%s", probably a Docker service '
+                'name. Change it to an address reachable from this host.'
+                % api_host)
+    plan.actions.append(
+        'The PowerDNS API URL may also be stored in the database (Settings > '
+        'Server). Check it after the first sign-in.')
+
+
+# ---------------------------------------------------------------------------
+# Writing
+# ---------------------------------------------------------------------------
+
+def sh_quote(name, value, plan):
+    """VAR='value', readable by systemd EnvironmentFile= and by sh."""
+    if "'" in value or '\n' in value or '\r' in value or '\x00' in value:
+        plan.error('%s contains a quote, a line break or a NUL character and '
+                   'cannot be written to secrets.env; set it by hand' % name)
+        return None
+    if '\\' in value:
+        plan.warn('%s contains a backslash: check that the service reads it '
+                  'unchanged' % name)
+    return "%s='%s'" % (name, value)
+
+
+def new_secrets_text(old_text, plan, stamp):
+    lines = old_text.splitlines()
+    pending = dict(plan.secrets)
+    out = []
+    for line in lines:
+        match = re.match(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=', line)
+        if match and match.group(1) in pending:
+            name = match.group(1)
+            new = sh_quote(name, pending.pop(name), plan)
+            out.append(new if new is not None else line)
+        else:
+            out.append(line)
+    if pending:
+        out.append('')
+        out.append('# Imported from Docker by pda-import-docker-env on %s' % stamp)
+        for name in sorted(pending):
+            new = sh_quote(name, pending[name], plan)
+            if new is not None:
+                out.append(new)
+    return '\n'.join(out) + '\n'
+
+
+def new_config_text(old_text, plan, stamp):
+    begin = old_text.find(BLOCK_BEGIN)
+    end = old_text.find(BLOCK_END)
+    if begin != -1 and end != -1 and end > begin:
+        end = old_text.find('\n', end)
+        end = len(old_text) if end == -1 else end + 1
+        old_text = old_text[:begin].rstrip('\n') + '\n' + old_text[end:]
+    if not plan.config:
+        return old_text
+    block = ['', '%s (%s)' % (BLOCK_BEGIN, stamp),
+             '# These values were environment variables of the container. They',
+             '# come last, so they replace the same names set above.']
+    for name in sorted(plan.config):
+        block.append('%s = %r' % (name, plan.config[name]))
+    block.append(BLOCK_END)
+    return old_text.rstrip('\n') + '\n' + '\n'.join(block) + '\n'
+
+
+def write_file(path, text, stamp, group_name):
+    st = os.stat(path)
+    backup = path + BACKUP_INFIX + stamp
+    counter = 1
+    while os.path.exists(backup):
+        counter += 1
+        backup = '%s%s%s.%d' % (path, BACKUP_INFIX, stamp, counter)
+    shutil.copy2(path, backup)
+    os.chown(backup, st.st_uid, st.st_gid)
+    os.chmod(backup, st.st_mode & 0o7777)
+    try:
+        gid = grp.getgrnam(group_name).gr_gid
+    except KeyError:
+        gid = st.st_gid
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix='.pda-import.', dir=directory)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+        os.chown(tmp, 0, gid)
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return backup
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def print_report(plan, inspect, args):
+    if inspect is not None:
+        config = inspect.get('Config') or {}
+        print('Container: %s, image %s' % (
+            (inspect.get('Name') or '?').lstrip('/'), config.get('Image', '?')))
+        mounts = inspect.get('Mounts') or []
+        if mounts:
+            print('Volumes and bind mounts (host side -> container side):')
+            for m in mounts:
+                print('  %s %s -> %s' % (m.get('Type', '?'),
+                                         m.get('Source') or m.get('Name') or '?',
+                                         m.get('Destination', '?')))
+        print()
+
+    width = max([len(r[0]) for r in plan.rows] + [8])
+    print('%-*s  %-28s  %s' % (width, 'Variable', 'Destination', 'Value'))
+    for name, dest, value in plan.rows:
+        print('%-*s  %-28s  %s' % (width, name, dest, value))
+    gunicorn = [(GUNICORN[n][0], v) for n, d, v in plan.rows if n in GUNICORN]
+    if gunicorn:
+        print()
+        print('gunicorn.conf.py is not changed. The container used:')
+        for key, value in gunicorn:
+            print('  %s = %s' % (key, value))
+        print('The package listens on 127.0.0.1:9191 with 2 workers. Keep the '
+              'loopback address and put a reverse proxy in front.')
+    for msg in plan.warnings:
+        print('warning: ' + msg)
+    for msg in plan.actions:
+        print('to do: ' + msg)
+    for msg in plan.errors:
+        print('error: ' + msg, file=sys.stderr)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        prog='pda-import-docker-env',
+        description='Import the environment of a PowerDNS-Admin container '
+                    'into /etc/powerdns-admin/secrets.env and config.py.')
+    parser.add_argument('input', help='env file, "docker inspect" JSON, or - '
+                                      'for standard input')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='show what would be written, write nothing')
+    parser.add_argument('--conf-dir', default=DEFAULT_CONF_DIR,
+                        help='configuration directory (default %(default)s)')
+    parser.add_argument('--app-dir', default=DEFAULT_APP_DIR,
+                        help='application directory, for the conversion '
+                             'rules (default %(default)s)')
+    parser.add_argument('--secret-dir',
+                        help='directory holding copies of the files named by '
+                             '*_FILE variables (matched by file name)')
+    parser.add_argument('--keep-default-salt', action='store_true',
+                        help='when the container had no SALT, import the '
+                             'built-in salt so that API keys keep working')
+    args = parser.parse_args(argv)
+
+    if args.input == '-':
+        text = sys.stdin.read()
+    else:
+        try:
+            with open(args.input, encoding='utf-8') as fh:
+                text = fh.read()
+        except OSError as exc:
+            print('pda-import-docker-env: %s' % exc, file=sys.stderr)
+            return 2
+
+    plan = Plan()
+    pairs, inspect = parse_input(text, plan)
+    env = {}
+    for name, value in pairs:
+        if name in env and env[name] != value:
+            plan.warn('%s is set more than once; the last value is used' % name)
+        env[name] = value
+    env = resolve_file_variables(env, args.secret_dir, plan)
+
+    app_settings = load_app_settings(args.app_dir)
+    if app_settings is None:
+        plan.warn('%s not found: every setting goes to secrets.env unchanged'
+                  % os.path.join(args.app_dir, 'powerdnsadmin/lib/settings.py'))
+    classify(env, app_settings, plan, args.keep_default_salt)
+
+    secrets_path = os.path.join(args.conf_dir, 'secrets.env')
+    config_path = os.path.join(args.conf_dir, 'config.py')
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+
+    # Build the new texts first: quoting problems are errors too.
+    secrets_text = config_text = None
+    if os.path.isfile(secrets_path) and os.path.isfile(config_path):
+        try:
+            with open(secrets_path, encoding='utf-8') as fh:
+                secrets_text = new_secrets_text(fh.read(), plan, stamp)
+            with open(config_path, encoding='utf-8') as fh:
+                config_text = new_config_text(fh.read(), plan, stamp)
+        except OSError as exc:
+            plan.error('cannot read %s: %s' % (args.conf_dir, exc))
+    else:
+        for name, value in plan.secrets.items():
+            sh_quote(name, value, plan)
+        if not args.dry_run:
+            plan.error('%s or %s not found: install the powerdns-admin '
+                       'package first' % (secrets_path, config_path))
+
+    print_report(plan, inspect, args)
+
+    if plan.errors:
+        print('\nNothing written.', file=sys.stderr)
+        return 1
+    if args.dry_run:
+        print('\nDry run: nothing written. Secret values are not shown.')
+        return 0
+    if os.geteuid() != 0:
+        print('\npda-import-docker-env: run as root to write %s' % args.conf_dir,
+              file=sys.stderr)
+        return 1
+
+    written = []
+    if plan.secrets:
+        written.append((secrets_path,
+                        write_file(secrets_path, secrets_text, stamp, APP_GROUP)))
+    if config_text is not None:
+        with open(config_path, encoding='utf-8') as fh:
+            current = fh.read()
+        if config_text != current:
+            written.append((config_path,
+                            write_file(config_path, config_text, stamp, APP_GROUP)))
+    print()
+    for path, backup in written:
+        print('written: %s (previous version: %s)' % (path, backup))
+    if not written:
+        print('nothing to write')
+    print('Next: systemctl restart powerdns-admin, then journalctl -u powerdns-admin')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

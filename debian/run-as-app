@@ -1,0 +1,51 @@
+#!/bin/sh
+# /usr/lib/powerdns-admin/run-as-app COMMAND [ARGUMENTS...]
+#
+# Run COMMAND as the powerdns-admin user with the same environment as the
+# systemd unit powerdns-admin.service: an empty environment, then the
+# unit's Environment= values, then /etc/powerdns-admin/secrets.env
+# (EnvironmentFile=, which wins), working directory /opt/powerdns-admin,
+# umask 0027. Standard input, output and error are passed through.
+#
+# Used by powerdns-admin-init and powerdns-admin-flask. The postinst script
+# has its own copy of this logic; keep both in line with the unit file.
+
+set -eu
+
+APP_USER=powerdns-admin
+APP_DIR=/opt/powerdns-admin
+SECRETS=/etc/powerdns-admin/secrets.env
+STATE_DIR=/var/lib/powerdns-admin
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "run-as-app: must be run as root" >&2
+    exit 1
+fi
+if [ $# -lt 1 ]; then
+    echo "usage: run-as-app COMMAND [ARGUMENTS...]" >&2
+    exit 2
+fi
+if [ ! -r "$SECRETS" ]; then
+    echo "run-as-app: $SECRETS not found; is the powerdns-admin package configured?" >&2
+    exit 1
+fi
+
+# The inner shell runs as the service user, which can read secrets.env
+# (mode 0640, group powerdns-admin). Nothing from the caller's environment
+# leaks into the application.
+exec runuser -u "$APP_USER" -- \
+    env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$STATE_DIR" LANG=C.UTF-8 \
+    /bin/sh -c '
+        set -e
+        umask 0027
+        export FLASK_APP=powerdnsadmin/__init__.py
+        export FLASK_CONF=/etc/powerdns-admin/config.py
+        export POWERDNSADMIN_ASSETS_PREBUILT=1
+        export PYTHONDONTWRITEBYTECODE=1
+        set -a
+        . "$0"
+        set +a
+        cd "$1"
+        shift
+        exec "$@"
+    ' "$SECRETS" "$APP_DIR" "$@"

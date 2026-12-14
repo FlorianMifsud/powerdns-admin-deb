@@ -1,0 +1,23 @@
+Package: powerdns-admin
+Version: @VERSION@
+Architecture: amd64
+Maintainer: @MAINTAINER@
+Installed-Size: @INSTALLED_SIZE@
+Depends: @DEPENDS@
+Recommends: ca-certificates
+Suggests: nginx | apache2, pdns-server
+Section: admin
+Priority: optional
+Homepage: https://github.com/PowerDNS-Admin/PowerDNS-Admin
+Description: web interface for the PowerDNS Authoritative Server
+ PowerDNS-Admin is a web application to manage zones and records of a
+ PowerDNS Authoritative Server through its HTTP API, with users, accounts,
+ roles, API keys, LDAP, SAML and OAuth authentication, and an activity log.
+ .
+ This package ships the upstream release @UPSTREAM_VERSION@ with its Python
+ dependencies in a private virtual environment under /opt/powerdns-admin and
+ prebuilt web assets. It runs as the systemd service powerdns-admin, listens
+ on 127.0.0.1:9191 and uses an SQLite database in /var/lib/powerdns-admin by
+ default. MySQL/MariaDB and PostgreSQL are supported.
+ .
+ This is not an official package of the PowerDNS-Admin project.

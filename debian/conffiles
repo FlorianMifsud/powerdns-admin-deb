@@ -1,0 +1,2 @@
+/etc/powerdns-admin/config.py
+/etc/powerdns-admin/gunicorn.conf.py

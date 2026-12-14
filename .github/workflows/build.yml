@@ -1,0 +1,214 @@
+# Build, test and publish the powerdns-admin packages.
+#
+# Runs every day and on demand. When the latest upstream release (or the
+# given tag) is not yet published, it builds one .deb per distribution in a
+# container of that distribution, runs test.sh on each in a fresh container,
+# then publishes a signed apt repository to GitHub Pages.
+#
+# Repository settings needed (no secret is stored in this file):
+#   Settings > Pages > Source: GitHub Actions
+#   Secrets:   APT_SIGNING_KEY             ASCII-armored private signing key
+#              APT_SIGNING_KEY_PASSPHRASE  its passphrase (optional)
+#   Variables: APT_REPO_URL   public URL of the repository, used to read the
+#                             published version (e.g. https://florianmifsud.github.io/powerdns-admin-deb)
+#              MAINTAINER     "Name <email>" written in the packages
+#              DEB_REVISION   Debian revision, default 1; raise it to republish
+#                             the same upstream version with packaging changes
+
+name: build
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream tag to build (empty: latest release)'
+        required: false
+        default: ''
+      force:
+        description: 'Build and publish even if this version is already published'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-and-publish
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: PowerDNS-Admin/PowerDNS-Admin
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.latest.outputs.tag }}
+      marker: ${{ steps.compare.outputs.marker }}
+      build: ${{ steps.compare.outputs.build }}
+    steps:
+      - name: Find the upstream release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_REF:-}" ]; then
+            tag="$INPUT_REF"
+          else
+            tag="$(gh release view --repo "$UPSTREAM_REPO" --json tagName --jq .tagName)"
+          fi
+          if ! [[ "$tag" =~ ^v?[0-9][0-9A-Za-z.+-]*$ ]]; then
+            echo "Unexpected tag name: $tag" >&2
+            exit 1
+          fi
+          echo "Upstream tag: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Compare with the published version
+        id: compare
+        env:
+          TAG: ${{ steps.latest.outputs.tag }}
+          FORCE: ${{ inputs.force }}
+          REPO_URL: ${{ vars.APT_REPO_URL }}
+          DEB_REVISION: ${{ vars.DEB_REVISION || '1' }}
+        run: |
+          set -euo pipefail
+          marker="${TAG}-${DEB_REVISION}"
+          published=""
+          if [ -n "${REPO_URL:-}" ]; then
+            published="$(curl -fsSL "${REPO_URL%/}/version.txt" 2>/dev/null || true)"
+          fi
+          echo "Wanted: $marker, published: ${published:-none}"
+          if [ "${FORCE:-false}" = "true" ] || [ "$published" != "$marker" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "marker=$marker" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - distro: trixie
+            image: debian:trixie
+          - distro: noble
+            image: ubuntu:24.04
+    env:
+      DISTRO: ${{ matrix.distro }}
+      IMAGE: ${{ matrix.image }}
+      TAG: ${{ needs.check.outputs.tag }}
+      DEB_REVISION: ${{ vars.DEB_REVISION || '1' }}
+      MAINTAINER: ${{ vars.MAINTAINER || 'Florian Mifsud <contact@florianmifsud.fr>' }}
+    steps:
+      - name: Check out the packaging
+        uses: actions/checkout@v4
+        with:
+          path: packaging
+          persist-credentials: false
+
+      - name: Check out upstream
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.check.outputs.tag }}
+          path: upstream
+          persist-credentials: false
+
+      - name: Check that the upstream VERSION file matches the tag
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < upstream/powerdnsadmin/VERSION)"
+          if [ "$version" != "${TAG#v}" ]; then
+            echo "VERSION file says $version, tag is $TAG" >&2
+            exit 1
+          fi
+
+      - name: Build the package
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          SOURCE_DATE_EPOCH="$(git -C upstream log -1 --format=%ct)"
+          docker run --rm \
+            -e DEB_REVISION -e MAINTAINER -e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+            -v "$PWD/upstream:/src:ro" \
+            -v "$PWD/packaging:/packaging:ro" \
+            -v "$PWD/out:/out" \
+            "$IMAGE" bash /packaging/build.sh "$DISTRO"
+          ls -l out
+
+      - name: Test the package in a fresh container
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD/out:/debs:ro" \
+            -v "$PWD/packaging:/packaging:ro" \
+            "$IMAGE" bash /packaging/test.sh /debs
+
+      - name: Keep the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.distro }}
+          path: out/*.deb
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Check out the packaging
+        uses: actions/checkout@v4
+        with:
+          path: packaging
+          persist-credentials: false
+
+      - name: Fetch the packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: deb-*
+          merge-multiple: true
+          path: debs
+
+      - name: Install repository tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils gnupg xz-utils
+
+      - name: Build the signed repository
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          APT_SIGNING_KEY_PASSPHRASE: ${{ secrets.APT_SIGNING_KEY_PASSPHRASE }}
+          MARKER: ${{ needs.check.outputs.marker }}
+        run: |
+          set -euo pipefail
+          bash packaging/repo/make-repo.sh debs site
+          printf '%s\n' "$MARKER" > site/version.txt
+          cp packaging/README.md site/README.md
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload the site
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy
+        id: deploy
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,10 @@
+powerdns-admin (@VERSION@) @DISTRO@; urgency=medium
+
+  * Package upstream release @UPSTREAM_VERSION@ for @DISTRO@
+    (Python @PYVER@ virtual environment, prebuilt assets).
+  * First installation creates an administrator account with a random
+    password (/etc/powerdns-admin/initial-admin-password) and turns
+    sign-up off. New tools: powerdns-admin-init, powerdns-admin-flask,
+    pda-import-docker-env. Guide: migrate-from-docker.md.
+
+ -- @MAINTAINER@  @DATE@
