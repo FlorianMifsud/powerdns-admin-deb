@@ -27,12 +27,9 @@ was built for.
 
 ## Installation
 
-Replace `https://florianmifsud.github.io/powerdns-admin-deb` with the address of this repository's
-GitHub Pages site.
-
 ```sh
-sudo curl -fsSL --create-dirs -o /etc/apt/keyrings/powerdns-admin.gpg https://florianmifsud.github.io/powerdns-admin-deb/powerdns-admin.gpg
-echo "deb [signed-by=/etc/apt/keyrings/powerdns-admin.gpg] https://florianmifsud.github.io/powerdns-admin-deb $(. /etc/os-release && echo "$VERSION_CODENAME") main" | sudo tee /etc/apt/sources.list.d/powerdns-admin.list
+sudo curl -fsSL --create-dirs -o /etc/apt/keyrings/powerdns-admin.gpg https://repo.florianmifsud.fr/powerdns-admin/powerdns-admin.gpg
+echo "deb [signed-by=/etc/apt/keyrings/powerdns-admin.gpg] https://repo.florianmifsud.fr/powerdns-admin $(. /etc/os-release && echo "$VERSION_CODENAME") main" | sudo tee /etc/apt/sources.list.d/powerdns-admin.list
 sudo apt update && sudo apt install powerdns-admin
 ```
 

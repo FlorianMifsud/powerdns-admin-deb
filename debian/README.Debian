@@ -195,8 +195,23 @@ http://localhost:9191) when you harden further:
   - HSTS_ENABLED = True: the application redirects every HTTP request to
     HTTPS, so the tunnel no longer works. Prefer the HSTS header in nginx.
 
-Do not change the bind address in gunicorn.conf.py to 0.0.0.0 to reach the
-application directly: it would be served in clear text.
+Listening on the network without a proxy
+----------------------------------------
+
+The recommended setup is nginx or Apache with HTTPS in front of the service.
+If you still want the application to answer directly on the network, for
+example on a trusted internal network, set in
+/etc/powerdns-admin/gunicorn.conf.py:
+
+  bind = '0.0.0.0:9191'
+
+then run "systemctl restart powerdns-admin".
+
+Know what this means: the application is then served over plain HTTP.
+Passwords, session cookies and API keys cross the network in clear text.
+Do not do this on a machine reachable from the Internet. Leave
+SESSION_COOKIE_SECURE, CSRF_COOKIE_SECURE and HSTS_ENABLED unset in that
+case, since they require HTTPS.
 
 Running the flask command by hand
 ---------------------------------

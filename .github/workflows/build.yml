@@ -10,7 +10,7 @@
 #   Secrets:   APT_SIGNING_KEY             ASCII-armored private signing key
 #              APT_SIGNING_KEY_PASSPHRASE  its passphrase (optional)
 #   Variables: APT_REPO_URL   public URL of the repository, used to read the
-#                             published version (e.g. https://florianmifsud.github.io/powerdns-admin-deb)
+#                             published version (e.g. https://repo.florianmifsud.fr/powerdns-admin)
 #              MAINTAINER     "Name <email>" written in the packages
 #              DEB_REVISION   Debian revision, default 1; raise it to republish
 #                             the same upstream version with packaging changes
