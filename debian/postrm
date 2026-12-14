@@ -4,7 +4,7 @@
 # remove: keep the data (/var/lib/powerdns-admin), the secrets, the
 #         configuration and the system user.
 # purge:  delete the data, the secrets, the initial administrator password
-#         file, the backups written by pda-import-docker-env, any file left
+#         file, the backups written by pda-import-config, any file left
 #         in /opt/powerdns-admin and the system user and group.
 
 set -e
@@ -42,8 +42,11 @@ case "$1" in
         # temporary files.
         rm -f "$CONF_DIR/initial-admin-password"
         rm -f "$CONF_DIR"/.initial-admin-password.*
-        # Backups and temporary files written by pda-import-docker-env.
-        rm -f "$CONF_DIR"/secrets.env.before-docker-import.* \
+        # Backups and temporary files written by pda-import-config (and by
+        # its former name, pda-import-docker-env).
+        rm -f "$CONF_DIR"/secrets.env.before-import.* \
+              "$CONF_DIR"/config.py.before-import.* \
+              "$CONF_DIR"/secrets.env.before-docker-import.* \
               "$CONF_DIR"/config.py.before-docker-import.* \
               "$CONF_DIR"/.pda-import.*
         # dpkg has already removed the conffiles; drop leftovers of

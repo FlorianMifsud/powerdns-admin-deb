@@ -1,0 +1,1794 @@
+#!/usr/bin/env python3
+"""Import the settings of an existing PowerDNS-Admin installation into the
+powerdns-admin Debian package.
+
+Sources (at least one):
+
+  INPUT               the environment of a Docker container: an env file (the
+                      file given to "docker run --env-file" or "env_file:" in
+                      Compose) or the JSON printed by "docker inspect CONTAINER"
+  --from-unit FILE    the systemd unit of a manual installation, best the
+                      output of "systemctl cat powerdns-admin.service" (it
+                      includes the drop-in files). Environment=,
+                      EnvironmentFile=, WorkingDirectory=, User=, ExecStart=
+                      and, for a .socket unit, ListenStream= are read.
+  --from-config FILE  a Python configuration file of a manual installation,
+                      for example configs/production.py (the file named by
+                      FLASK_CONF). Without --from-config, the files named by
+                      FLASK_CONF and by create_app(config=...) in the unit
+                      are read.
+
+The Python file is NEVER run. It is parsed with the "ast" module and only the
+module-level assignments whose value can be computed from constants are used:
+literals, names assigned earlier in the file, string concatenation and
+formatting, f-strings, urllib.parse.quote/quote_plus, os.path.join/dirname/
+abspath/basename/normpath, os.getenv and os.environ.get (resolved from the
+unit's environment, else the default written in the file). Every other
+assignment and every other statement (if, try, for, def, function calls...)
+is reported and left for you to copy by hand.
+
+Settings are combined in the order the application uses
+(powerdnsadmin/__init__.py, create_app): the FLASK_CONF file, then the file
+given to create_app(config=...), then the environment, which wins.
+
+The result is written to:
+
+  /etc/powerdns-admin/secrets.env  SECRET_KEY, SALT, database settings,
+                                   passwords, keys and PDNS_ADMIN_LOG_LEVEL,
+                                   as environment variables
+  /etc/powerdns-admin/config.py    the other application settings, in a
+                                   block at the end of the file (a second run
+                                   replaces the block)
+
+Both files are backed up first (*.before-import.<UTC time>). Gunicorn and
+listen settings are only reported. A SQLite database is never copied: the
+tool tells you which file to copy.
+
+With --dry-run nothing is written. Secret values are always masked on screen.
+
+Only the Python standard library is used. When the package is installed,
+the conversion rules for environment values are read from
+/opt/powerdns-admin/powerdnsadmin/lib/settings.py.
+
+Examples:
+  docker inspect powerdns_admin > pda.json
+  pda-import-config --dry-run pda.json
+
+  systemctl cat powerdns-admin.service > unit.txt
+  pda-import-config --dry-run --from-unit unit.txt
+  pda-import-config --dry-run --from-config /opt/web/powerdns-admin/configs/production.py
+
+The previous name of this tool, pda-import-docker-env, still works.
+
+Exit codes: 0 done, 1 error (nothing written), 2 usage error.
+"""
+
+import argparse
+import ast
+import datetime
+import grp
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import sys
+import tempfile
+from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlsplit, urlunsplit
+
+sys.dont_write_bytecode = True
+
+PROG = os.path.basename(sys.argv[0] or '') or 'pda-import-config'
+DEFAULT_CONF_DIR = '/etc/powerdns-admin'
+DEFAULT_APP_DIR = '/opt/powerdns-admin'
+APP_GROUP = 'powerdns-admin'
+BACKUP_INFIX = '.before-import.'
+BLOCK_BEGIN = '# BEGIN settings imported by pda-import-config'
+BLOCK_END = '# END settings imported by pda-import-config'
+# Blocks written by earlier versions of this tool (pda-import-docker-env).
+LEGACY_BLOCKS = (
+    ('# BEGIN settings imported from Docker by pda-import-docker-env',
+     '# END settings imported from Docker'),
+)
+
+# Set by the image, by Docker, by systemd or by a virtualenv; not settings of
+# the application (docker/common/Dockerfile.app, ENV lines).
+IGNORED_VARIABLES = {
+    'PATH', 'HOME', 'HOSTNAME', 'TERM', 'LANG', 'LC_ALL', 'LANGUAGE',
+    'DEBIAN_FRONTEND', 'FLASK_APP', 'POWERDNSADMIN_ASSETS_PREBUILT',
+    'PYTHONDONTWRITEBYTECODE', 'PYTHONUNBUFFERED', 'GPG_KEY',
+    'PYTHON_VERSION', 'PYTHON_SHA256', 'PYTHON_PIP_VERSION',
+    'VIRTUAL_ENV', 'PYTHONPATH', 'PYTHONHOME',
+}
+
+# Environment variables not imported on purpose.
+DROPPED_DOCKER = {
+    'FLASK_CONF': 'the package always uses /etc/powerdns-admin/config.py; copy '
+                  'any setting from the file mounted in the container by hand, '
+                  'or pass that file with --from-config',
+    'PDA_ALLOW_INSECURE_SECRETS': 'it turns off the SECRET_KEY and SALT checks '
+                                  '(lib/deployment_secrets.py)',
+    'FLASK_DEBUG': 'debug mode must not be used in production',
+    'FLASK_ENV': 'debug mode must not be used in production',
+    'PORT': 'only used by run.py; the package listens where gunicorn.conf.py says',
+}
+DROPPED_HOST = dict(DROPPED_DOCKER)
+DROPPED_HOST.update({
+    'FLASK_CONF': 'used here to find the configuration file; the package '
+                  'always uses /etc/powerdns-admin/config.py',
+    'BIND_ADDRESS': 'only used by run.py; the package listens where '
+                    'gunicorn.conf.py says',
+    'GUNICORN_WORKERS': 'only read by the Docker entrypoint',
+    'GUNICORN_TIMEOUT': 'only read by the Docker entrypoint',
+    'GUNICORN_LOGLEVEL': 'the package unit sets it',
+})
+
+# Read by docker/production/entrypoint.sh for gunicorn, not by the app.
+GUNICORN = {
+    'GUNICORN_WORKERS': ('workers', '4'),
+    'GUNICORN_TIMEOUT': ('timeout', '120'),
+    'GUNICORN_LOGLEVEL': ('loglevel', 'info'),
+    'BIND_ADDRESS': ('bind', '0.0.0.0:80'),
+}
+
+# Names of a Python configuration file not imported on purpose.
+DROPPED_CONFIG = {
+    'BIND_ADDRESS': 'only used by run.py (the development server); the package '
+                    'listens where gunicorn.conf.py says',
+    'PORT': 'only used by run.py (the development server); the package '
+            'listens where gunicorn.conf.py says',
+    'TESTING': 'it turns off the SECRET_KEY and SALT checks '
+               '(lib/deployment_secrets.py)',
+    'DEBUG': 'debug mode must not be used in production',
+    'ENV': 'not used by this version',
+    'SQLA_DB_USER': 'helper of configs/development.py, not read by the '
+                    'application (the URI built from it is what counts)',
+    'SQLA_DB_PASSWORD': 'helper of configs/development.py, not read by the '
+                        'application (the URI built from it is what counts)',
+    'SQLA_DB_HOST': 'helper of configs/development.py, not read by the '
+                    'application (the URI built from it is what counts)',
+    'SQLA_DB_NAME': 'helper of configs/development.py, not read by the '
+                    'application (the URI built from it is what counts)',
+    'SQLA_DB_PORT': 'helper of a configuration template, not read by the '
+                    'application (the URI built from it is what counts)',
+}
+
+# Read from the environment only, so they must stay environment variables.
+#   DATABASE_*: lib/settings.py build_database_uri_from_environment()
+#   PDNS_ADMIN_LOG_LEVEL: powerdnsadmin/__init__.py, logging set-up
+ENV_ONLY = {
+    'SECRET_KEY', 'SALT', 'SQLALCHEMY_DATABASE_URI',
+    'DATABASE_DRIVER', 'DATABASE_USER', 'DATABASE_PASSWORD', 'DATABASE_HOST',
+    'DATABASE_PORT', 'DATABASE_NAME', 'DATABASE_EXTRA_PARAMS',
+    'PDNS_ADMIN_LOG_LEVEL',
+}
+DATABASE_VARIABLES = {n for n in ENV_ONLY if n.startswith('DATABASE_')}
+# In a Python configuration file these have no effect.
+ENV_READ_ONLY = DATABASE_VARIABLES | {'PDNS_ADMIN_LOG_LEVEL'}
+
+# Variables whose *_FILE content loses its trailing newline in the
+# application (lib/settings.py read_environment_value callers).
+FILE_NEWLINE_STRIPPED = {
+    'SECRET_KEY', 'SALT', 'SQLALCHEMY_DATABASE_URI',
+    'DATABASE_USER', 'DATABASE_PASSWORD', 'DATABASE_NAME',
+}
+
+SECRET_NAME_RE = re.compile(r'(PASSWORD|SECRET|TOKEN|_KEY$)')
+
+# lib/deployment_secrets.py
+PUBLISHED_SECRET_KEYS = {
+    'e951e5a1f4b94151b360f47edf596dd2', 'changeme_secret', 'a-very-secret-key',
+    'NotVerySecret', 'INSECURE-CHANGE-ME-9I0DAtfkfj5JmBkPSaHah3ECAa8Df5KK',
+}
+DEFAULT_SALT = '$2b$12$yLUMTIfl21FKJQpTkRQXCu'   # default_config.py
+SALT_RE = re.compile(r'^\$2[abxy]?\$[0-9]{2}\$[./A-Za-z0-9]{22}$')
+KEY_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+
+
+class Plan:
+    def __init__(self):
+        self.secrets = {}        # name -> value, for secrets.env
+        self.config = {}         # name -> Python value, for config.py
+        self.rows = []           # (name, destination, shown value, origin)
+        self.info = []
+        self.warnings = []
+        self.errors = []
+        self.actions = []        # things the user must do by hand
+
+    def row(self, name, destination, value_shown, origin=''):
+        self.rows.append((name, destination, value_shown, origin))
+
+    def warn(self, msg):
+        self.warnings.append(msg)
+
+    def error(self, msg):
+        self.errors.append(msg)
+
+    def unimport(self, name, value_shown):
+        """Take back a variable already planned for secrets.env/config.py."""
+        origin = ''
+        for row in self.rows:
+            if row[0] == name:
+                origin = row[3]
+        self.secrets.pop(name, None)
+        self.config.pop(name, None)
+        self.rows = [row for row in self.rows if row[0] != name]
+        self.rows.append((name, 'not imported', value_shown, origin))
+
+
+class Item:
+    """One setting found in the sources."""
+    __slots__ = ('value', 'kind', 'origin')
+
+    def __init__(self, value, kind, origin):
+        self.value = value      # str for kind "env", a literal for kind "py"
+        self.kind = kind        # "env" or "py"
+        self.origin = origin    # shown in the report
+
+
+class Context:
+    def __init__(self):
+        self.docker = False
+        self.what = 'the old installation'
+        self.unit = None
+        self.old_app_dir = None
+        self.config_files = []
+        self.unresolved = {}     # name -> (where, reason)
+        self.package_values = {}
+        self.sources = []
+        self.exec_info = None
+
+
+def masked(value):
+    if value == '':
+        return '<empty>'
+    return '<hidden, %d characters>' % len(value)
+
+
+def masked_uri(uri):
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return masked(uri)
+    if '@' not in parts.netloc:
+        return uri
+    userinfo, host = parts.netloc.rsplit('@', 1)
+    if ':' in userinfo:
+        userinfo = userinfo.split(':', 1)[0] + ':****'
+    return urlunsplit((parts.scheme, userinfo + '@' + host, parts.path,
+                       parts.query, parts.fragment))
+
+
+def is_secret(name):
+    return name in ('SECRET_KEY', 'SALT', 'DATABASE_PASSWORD') \
+        or bool(SECRET_NAME_RE.search(name))
+
+
+def shown(name, value):
+    if not isinstance(value, str):
+        if is_secret(name) and value is not None:
+            return '<hidden>'
+        return repr(value)
+    if name == 'SQLALCHEMY_DATABASE_URI':
+        return masked_uri(value)
+    if is_secret(name):
+        return masked(value)
+    return repr(value)
+
+
+def looks_like_service_name(host):
+    """A bare name such as "mysql" is usually a Compose service name."""
+    if not host:
+        return False
+    host = host.strip('[]').lower()
+    return host != 'localhost' and '.' not in host and ':' not in host
+
+
+# ---------------------------------------------------------------------------
+# Input: environment (Docker env file, docker inspect, systemd EnvironmentFile)
+# ---------------------------------------------------------------------------
+
+def parse_env_text(text, plan, label=None, systemd=False):
+    """Return a list of (name, value) from KEY=VALUE lines."""
+    pairs = []
+    prefix = '%s ' % label if label else ''
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith('#') or (systemd and line.startswith(';')):
+            continue
+        if line.startswith('export '):
+            line = line[len('export '):].lstrip()
+        if '=' not in line:
+            if systemd:
+                plan.warn('%sline %d: no "=", skipped' % (prefix, number))
+            else:
+                plan.warn('line %d: %s has no value (Docker takes it from the '
+                          'host environment); skipped' % (number, line))
+            continue
+        name, value = line.split('=', 1)
+        name = name.strip()
+        if systemd:
+            value = value.strip()
+        else:
+            value = raw.split('=', 1)[1].rstrip('\r')
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in '\'"':
+            value = value[1:-1]
+            if not systemd:
+                plan.warn('line %d: quotes around the value of %s removed '
+                          '(Compose removes them; "docker run --env-file" '
+                          'keeps them)' % (number, name))
+        if systemd and '\\' in value:
+            plan.warn('%sline %d: %s contains a backslash; systemd may read '
+                      'escapes differently, check the value' % (prefix, number, name))
+        if not systemd and '${' in value:
+            plan.warn('line %d: %s contains "${": Compose interpolation is not '
+                      'resolved here; prefer the "docker inspect" output'
+                      % (number, name))
+        pairs.append((name, value))
+    return pairs
+
+
+def parse_docker_input(text, plan):
+    """Return (ordered list of (name, value), docker inspect object or None)."""
+    stripped = text.lstrip()
+    if stripped.startswith('[') or stripped.startswith('{'):
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise SystemExit('%s: invalid JSON: %s' % (PROG, exc))
+        if isinstance(data, list):
+            if len(data) != 1:
+                raise SystemExit('%s: the docker inspect output must describe '
+                                 'exactly one container (found %d)'
+                                 % (PROG, len(data)))
+            data = data[0]
+        env = ((data.get('Config') or {}).get('Env')) or []
+        pairs = []
+        for item in env:
+            if '=' not in item:
+                plan.warn('%s: no value in the container environment, skipped' % item)
+                continue
+            name, value = item.split('=', 1)
+            pairs.append((name, value))
+        return pairs, data
+    return parse_env_text(text, plan), None
+
+
+def resolve_file_variables(env, secret_dir, plan, docker):
+    """Replace NAME_FILE entries by NAME when the file can be read."""
+    result = {}
+    for name, value in env.items():
+        if not name.endswith('_FILE') or name[:-5] in IGNORED_VARIABLES:
+            result.setdefault(name, value)
+            continue
+        base = name[:-5]
+        if base in env:
+            plan.error('%s and %s are both set; the application refuses this '
+                       '(lib/settings.py read_environment_value)' % (base, name))
+            continue
+        candidates = []
+        if secret_dir:
+            candidates.append(os.path.join(secret_dir, os.path.basename(value)))
+        candidates.append(value)
+        for path in candidates:
+            if os.path.isfile(path):
+                try:
+                    with open(path, encoding='utf-8') as fh:
+                        content = fh.read()
+                except (OSError, UnicodeDecodeError) as exc:
+                    plan.error('%s: cannot read %s: %s' % (name, path, exc))
+                    break
+                if content.endswith(('\n', '\r')):
+                    content = content.rstrip('\r\n')
+                    if base not in FILE_NEWLINE_STRIPPED:
+                        plan.warn('%s: trailing newline of %s removed (the '
+                                  'application kept it for this variable)'
+                                  % (base, path))
+                result[base] = content
+                plan.row(name, 'read from ' + path, '')
+                break
+        else:
+            if docker:
+                plan.actions.append(
+                    '%s=%s: file not found on this host. Copy it out of the '
+                    'container (for example "docker cp CONTAINER:%s ./secrets/") '
+                    'and run again with --secret-dir ./secrets, or add %s to '
+                    'secrets.env by hand.' % (name, value, value, base))
+            else:
+                plan.actions.append(
+                    '%s=%s: file not found. Add %s to secrets.env by hand.'
+                    % (name, value, base))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Input: systemd unit
+# ---------------------------------------------------------------------------
+
+class UnitInfo:
+    def __init__(self):
+        self.environment = []        # (name, value), in order
+        self.environment_files = []
+        self.working_directory = None
+        self.user = None
+        self.group = None
+        self.exec_start = []
+        self.listen = []
+        self.files = []
+
+
+def unit_lines(text):
+    """Logical lines: a line ending with a backslash continues."""
+    lines, buf = [], None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if buf is not None:
+            if line.startswith(('#', ';')):
+                continue
+            line = buf + ' ' + line
+            buf = None
+        if line.endswith('\\') and not line.startswith(('#', ';')):
+            buf = line[:-1].rstrip()
+            continue
+        lines.append(line)
+    if buf is not None:
+        lines.append(buf)
+    return lines
+
+
+def parse_unit_text(text, unit, plan, label):
+    section = None
+    for line in unit_lines(text):
+        if line.startswith('# /'):
+            # header printed by "systemctl cat" before each file
+            unit.files.append(line[2:].strip())
+            continue
+        if not line or line[0] in '#;':
+            continue
+        if line.startswith('[') and line.endswith(']'):
+            section = line[1:-1].strip()
+            continue
+        if '=' not in line:
+            continue
+        key, value = line.split('=', 1)
+        key, value = key.strip(), value.strip()
+        if section == 'Service':
+            if key == 'Environment':
+                if not value:
+                    unit.environment = []
+                    continue
+                try:
+                    words = shlex.split(value)
+                except ValueError as exc:
+                    plan.warn('%s: cannot read "Environment=%s": %s'
+                              % (label, value, exc))
+                    continue
+                for word in words:
+                    if '=' not in word:
+                        plan.warn('%s: "%s" in Environment= has no "=", skipped'
+                                  % (label, word))
+                        continue
+                    name, val = word.split('=', 1)
+                    if '%' in val:
+                        plan.warn('%s: %s contains "%%"; systemd specifiers are '
+                                  'not expanded here, check the value'
+                                  % (label, name))
+                    unit.environment.append((name, val))
+            elif key == 'EnvironmentFile':
+                if not value:
+                    unit.environment_files = []
+                else:
+                    unit.environment_files.append(value)
+            elif key == 'WorkingDirectory':
+                unit.working_directory = value.lstrip('-') or None
+            elif key == 'User':
+                unit.user = value or None
+            elif key == 'Group':
+                unit.group = value or None
+            elif key == 'ExecStart':
+                if not value:
+                    unit.exec_start = []
+                else:
+                    unit.exec_start.append(value)
+        elif section == 'Socket' and key == 'ListenStream' and value:
+            unit.listen.append(value)
+
+
+def unit_environment(unit, plan):
+    """Environment= first, then EnvironmentFile=, which wins (systemd.exec)."""
+    env = {}
+    for name, value in unit.environment:
+        env[name] = value
+    for spec in unit.environment_files:
+        optional = spec.startswith('-')
+        path = spec.lstrip('-')
+        try:
+            with open(path, encoding='utf-8') as fh:
+                text = fh.read()
+        except FileNotFoundError:
+            if optional:
+                plan.info.append('EnvironmentFile %s (optional) does not exist'
+                                 % path)
+            else:
+                plan.actions.append('EnvironmentFile %s not found: add its '
+                                    'variables by hand' % path)
+            continue
+        except (OSError, UnicodeDecodeError) as exc:
+            plan.actions.append('EnvironmentFile %s cannot be read (%s): run '
+                                'as root, or add its variables by hand'
+                                % (path, exc))
+            continue
+        plan.info.append('read EnvironmentFile ' + path)
+        for name, value in parse_env_text(text, plan, path, systemd=True):
+            env[name] = value
+    return env
+
+
+GUNICORN_OPTIONS = (
+    ('--bind', 'bind'), ('-b', 'bind'),
+    ('--workers', 'workers'), ('-w', 'workers'),
+    ('--timeout', 'timeout'), ('-t', 'timeout'),
+    ('--config', 'gunicorn_config'), ('-c', 'gunicorn_config'),
+)
+
+
+def analyse_exec_start(unit):
+    info = {'kind': None, 'bind': [], 'workers': None, 'timeout': None,
+            'gunicorn_config': None, 'app_config': None}
+    for command in unit.exec_start:
+        command = command.lstrip('@-:+!')
+        match = re.search(r'create_app\(\s*config\s*=\s*[\'"]([^\'"]+)[\'"]\s*\)',
+                          command)
+        if match:
+            info['app_config'] = match.group(1)
+        try:
+            words = shlex.split(command)
+        except ValueError:
+            words = command.split()
+        if not words:
+            continue
+        program = os.path.basename(words[0])
+        if 'gunicorn' in program:
+            info['kind'] = 'gunicorn'
+        elif 'uwsgi' in program:
+            info['kind'] = 'uwsgi'
+        elif program == 'run.py' or any(os.path.basename(w) == 'run.py'
+                                        for w in words[1:]):
+            info['kind'] = 'run.py (development server)'
+        i = 1
+        while i < len(words):
+            word = words[i]
+            for option, key in GUNICORN_OPTIONS:
+                value = None
+                if word == option and i + 1 < len(words):
+                    value = words[i + 1]
+                    i += 1
+                elif option.startswith('--') and word.startswith(option + '='):
+                    value = word.split('=', 1)[1]
+                if value is not None:
+                    if key == 'bind':
+                        info['bind'].append(value)
+                    else:
+                        info[key] = value
+                    break
+            i += 1
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Input: Python configuration file, read without running it
+# ---------------------------------------------------------------------------
+
+class NotConstant(Exception):
+    pass
+
+
+class _Ref:
+    """A module, a function or os.environ named in the file (never a value)."""
+    __slots__ = ('path',)
+
+    def __init__(self, path):
+        self.path = path
+
+
+class _Bound:
+    """A string method, such as 'mysql://{}'.format."""
+    __slots__ = ('obj', 'attr')
+
+    def __init__(self, obj, attr):
+        self.obj = obj
+        self.attr = attr
+
+
+PURE_FUNCTIONS = {
+    'urllib.parse.quote': quote,
+    'urllib.parse.quote_plus': quote_plus,
+    'urllib.parse.unquote': unquote,
+    'urllib.parse.unquote_plus': unquote_plus,
+    'os.path.join': os.path.join,
+    'os.path.dirname': os.path.dirname,
+    'os.path.basename': os.path.basename,
+    'os.path.abspath': os.path.abspath,
+    'os.path.normpath': os.path.normpath,
+    'int': int,
+    'str': str,
+    'float': float,
+    'bool': bool,
+}
+BUILTIN_NAMES = {'int', 'str', 'float', 'bool'}
+STR_METHODS = {'format', 'strip', 'lstrip', 'rstrip', 'lower', 'upper',
+               'replace', 'join', 'split'}
+LITERAL_TYPES = (str, bytes, int, float, bool, type(None))
+STATEMENT_NAMES = {
+    'If': 'if', 'Try': 'try', 'For': 'for', 'While': 'while', 'With': 'with',
+    'FunctionDef': 'def', 'AsyncFunctionDef': 'def', 'ClassDef': 'class',
+    'Expr': 'expression', 'Delete': 'del', 'Global': 'global',
+    'Match': 'match', 'Assert': 'assert', 'Raise': 'raise',
+}
+
+
+def is_literal(value):
+    if isinstance(value, LITERAL_TYPES):
+        return True
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return all(is_literal(v) for v in value)
+    if isinstance(value, dict):
+        return all(is_literal(k) and is_literal(v) for k, v in value.items())
+    return False
+
+
+def _check_operand(value):
+    if isinstance(value, (_Ref, _Bound)):
+        raise NotConstant('uses a module or a function as a value')
+    return value
+
+
+class ConfigEvaluator:
+    """Computes module-level assignments from constants only."""
+
+    def __init__(self, path, env):
+        self.path = path
+        self.env = env
+        # Flask runs the file as a module named "config" with __file__ set
+        # (flask/config.py, Config.from_pyfile).
+        self.names = {'__file__': path, '__name__': 'config'}
+        self.env_uses = []       # (line, variable, value used, from where)
+        self.line = 0
+
+    # -- expressions ---------------------------------------------------------
+
+    def value(self, node):
+        method = getattr(self, '_' + type(node).__name__, None)
+        if method is None:
+            raise NotConstant('%s is not supported here' % type(node).__name__)
+        return method(node)
+
+    def _Constant(self, node):
+        if node.value is Ellipsis:
+            raise NotConstant('"..." is not a value')
+        return node.value
+
+    def _Name(self, node):
+        if node.id in self.names:
+            return self.names[node.id]
+        if node.id in BUILTIN_NAMES:
+            return _Ref(node.id)
+        raise NotConstant('uses %s, which is not known here' % node.id)
+
+    def _elements(self, nodes):
+        out = []
+        for node in nodes:
+            if isinstance(node, ast.Starred):
+                raise NotConstant('"*" unpacking is not supported')
+            out.append(_check_operand(self.value(node)))
+        return out
+
+    def _List(self, node):
+        return self._elements(node.elts)
+
+    def _Tuple(self, node):
+        return tuple(self._elements(node.elts))
+
+    def _Set(self, node):
+        try:
+            return set(self._elements(node.elts))
+        except TypeError as exc:
+            raise NotConstant('cannot compute: %s' % exc)
+
+    def _Dict(self, node):
+        result = {}
+        for key, value in zip(node.keys, node.values):
+            if key is None:
+                raise NotConstant('"**" unpacking is not supported')
+            try:
+                result[_check_operand(self.value(key))] = \
+                    _check_operand(self.value(value))
+            except TypeError as exc:
+                raise NotConstant('cannot compute: %s' % exc)
+        return result
+
+    def _BinOp(self, node):
+        left = _check_operand(self.value(node.left))
+        right = _check_operand(self.value(node.right))
+        op = node.op
+        sequences = (str, bytes, list, tuple)
+        try:
+            if isinstance(op, ast.Add):
+                return left + right
+            if isinstance(op, ast.Mod) and isinstance(left, (str, bytes)):
+                return left % right
+            numbers = (int, float)
+            if isinstance(left, numbers) and isinstance(right, numbers) \
+                    and not isinstance(left, sequences):
+                if isinstance(op, ast.Sub):
+                    return left - right
+                if isinstance(op, ast.Mult):
+                    return left * right
+                if isinstance(op, ast.Div):
+                    return left / right
+                if isinstance(op, ast.FloorDiv):
+                    return left // right
+                if isinstance(op, ast.Mod):
+                    return left % right
+        except Exception as exc:
+            raise NotConstant('cannot compute: %s' % exc)
+        raise NotConstant('operator %s is not supported here' % type(op).__name__)
+
+    def _UnaryOp(self, node):
+        operand = _check_operand(self.value(node.operand))
+        if isinstance(node.op, ast.Not):
+            return not operand
+        if isinstance(operand, (int, float)) and not isinstance(operand, bool):
+            if isinstance(node.op, ast.USub):
+                return -operand
+            if isinstance(node.op, ast.UAdd):
+                return +operand
+        raise NotConstant('operator %s is not supported here' % type(node.op).__name__)
+
+    def _BoolOp(self, node):
+        result = None
+        for index, sub in enumerate(node.values):
+            result = _check_operand(self.value(sub))
+            if isinstance(node.op, ast.Or) and result:
+                return result
+            if isinstance(node.op, ast.And) and not result:
+                return result
+        return result
+
+    def _IfExp(self, node):
+        test = _check_operand(self.value(node.test))
+        return self.value(node.body if test else node.orelse)
+
+    def _Compare(self, node):
+        left = _check_operand(self.value(node.left))
+        for op, right_node in zip(node.ops, node.comparators):
+            right = _check_operand(self.value(right_node))
+            try:
+                if isinstance(op, ast.Eq):
+                    ok = left == right
+                elif isinstance(op, ast.NotEq):
+                    ok = left != right
+                elif isinstance(op, ast.In):
+                    ok = left in right
+                elif isinstance(op, ast.NotIn):
+                    ok = left not in right
+                elif isinstance(op, ast.Is):
+                    ok = left is right
+                elif isinstance(op, ast.IsNot):
+                    ok = left is not right
+                elif isinstance(op, ast.Lt):
+                    ok = left < right
+                elif isinstance(op, ast.LtE):
+                    ok = left <= right
+                elif isinstance(op, ast.Gt):
+                    ok = left > right
+                elif isinstance(op, ast.GtE):
+                    ok = left >= right
+                else:
+                    raise NotConstant('comparison %s is not supported'
+                                      % type(op).__name__)
+            except TypeError as exc:
+                raise NotConstant('cannot compare: %s' % exc)
+            if not ok:
+                return False
+            left = right
+        return True
+
+    def _JoinedStr(self, node):
+        parts = []
+        for part in node.values:
+            if isinstance(part, ast.Constant):
+                parts.append(str(part.value))
+                continue
+            if not isinstance(part, ast.FormattedValue):
+                raise NotConstant('unsupported f-string part')
+            value = _check_operand(self.value(part.value))
+            if part.conversion == ord('s'):
+                value = str(value)
+            elif part.conversion == ord('r'):
+                value = repr(value)
+            elif part.conversion == ord('a'):
+                value = ascii(value)
+            spec = ''
+            if part.format_spec is not None:
+                spec = self.value(part.format_spec)
+            try:
+                parts.append(format(value, spec))
+            except Exception as exc:
+                raise NotConstant('cannot format: %s' % exc)
+        return ''.join(parts)
+
+    def _Attribute(self, node):
+        base = self.value(node.value)
+        if isinstance(base, _Ref):
+            return _Ref(base.path + '.' + node.attr)
+        if isinstance(base, str) and node.attr in STR_METHODS:
+            return _Bound(base, node.attr)
+        raise NotConstant('attribute %s is not supported here' % node.attr)
+
+    def _Subscript(self, node):
+        base = self.value(node.value)
+        index_node = node.slice
+        if type(index_node).__name__ == 'Index':      # Python 3.8
+            index_node = index_node.value
+        if isinstance(index_node, ast.Slice):
+            raise NotConstant('slices are not supported')
+        index = _check_operand(self.value(index_node))
+        if isinstance(base, _Ref):
+            if base.path == 'os.environ':
+                return self._environment(index, None, required=True)
+            raise NotConstant('subscript of %s is not supported' % base.path)
+        if isinstance(base, (dict, list, tuple, str)):
+            try:
+                return base[index]
+            except Exception as exc:
+                raise NotConstant('cannot compute: %s' % exc)
+        raise NotConstant('subscript is not supported here')
+
+    def _Call(self, node):
+        function = self.value(node.func)
+        args = self._elements(node.args)
+        kwargs = {}
+        for keyword in node.keywords:
+            if keyword.arg is None:
+                raise NotConstant('"**" arguments are not supported')
+            kwargs[keyword.arg] = _check_operand(self.value(keyword.value))
+        if isinstance(function, _Ref):
+            path = function.path
+            if path in ('os.getenv', 'os.environ.get'):
+                if not args or not isinstance(args[0], str) or len(args) > 2:
+                    raise NotConstant('%s() with unexpected arguments' % path)
+                default = args[1] if len(args) == 2 else kwargs.get('default')
+                return self._environment(args[0], default, required=False)
+            if path in PURE_FUNCTIONS:
+                try:
+                    return PURE_FUNCTIONS[path](*args, **kwargs)
+                except Exception as exc:
+                    raise NotConstant('cannot compute %s(): %s' % (path, exc))
+            raise NotConstant('calls %s()' % path)
+        if isinstance(function, _Bound):
+            try:
+                return getattr(function.obj, function.attr)(*args, **kwargs)
+            except Exception as exc:
+                raise NotConstant('cannot compute str.%s(): %s'
+                                  % (function.attr, exc))
+        raise NotConstant('calls something that is not a known function')
+
+    def _environment(self, name, default, required):
+        if not isinstance(name, str):
+            raise NotConstant('environment variable name is not a string')
+        if name in self.env:
+            self.env_uses.append((self.line, name, self.env[name], 'unit'))
+            return self.env[name]
+        if required:
+            raise NotConstant('os.environ[%r] is not set in the environment '
+                              'read here (unit or container)' % name)
+        self.env_uses.append((self.line, name, default, 'default'))
+        return default
+
+    # -- statements ----------------------------------------------------------
+
+    def run(self, tree, plan):
+        result = {}         # NAME -> (value, line)
+        unresolved = {}     # NAME -> (line, reason)
+
+        def forget(names, line, reason):
+            for name in names:
+                self.names.pop(name, None)
+                if name.isupper():
+                    result.pop(name, None)
+                    unresolved[name] = (line, reason)
+
+        for node in tree.body:
+            line = getattr(node, 'lineno', 0)
+            self.line = line
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        self.names[alias.asname] = _Ref(alias.name)
+                    else:
+                        top = alias.name.split('.', 1)[0]
+                        self.names[top] = _Ref(top)
+                continue
+            if isinstance(node, ast.ImportFrom):
+                module = node.module or ''
+                for alias in node.names:
+                    if alias.name == '*':
+                        plan.warn('%s line %d: "from %s import *" is not '
+                                  'followed; names it defines are unknown here'
+                                  % (self.path, line, module))
+                        continue
+                    self.names[alias.asname or alias.name] = \
+                        _Ref((module + '.' if module else '') + alias.name)
+                continue
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+                continue            # docstring
+            if isinstance(node, ast.Pass):
+                continue
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                if isinstance(node, ast.Assign):
+                    targets, expr = node.targets, node.value
+                elif isinstance(node, ast.AnnAssign):
+                    if node.value is None:
+                        continue
+                    targets, expr = [node.target], node.value
+                else:
+                    targets = [node.target]
+                    if isinstance(node.target, ast.Name):
+                        expr = ast.BinOp(left=ast.Name(id=node.target.id,
+                                                       ctx=ast.Load()),
+                                         op=node.op, right=node.value)
+                    else:
+                        expr = None
+                if expr is None or not all(isinstance(t, ast.Name) for t in targets):
+                    names = sorted({sub.id for t in targets for sub in ast.walk(t)
+                                    if isinstance(sub, ast.Name)})
+                    forget(names, line, 'assigned together with other names '
+                                        'or as an item')
+                    continue
+                target_names = [t.id for t in targets]
+                try:
+                    value = self.value(expr)
+                except NotConstant as exc:
+                    forget(target_names, line, str(exc))
+                    continue
+                except RecursionError:
+                    forget(target_names, line, 'expression too deep')
+                    continue
+                except Exception as exc:     # anything unexpected: report it
+                    forget(target_names, line, 'cannot compute: %s' % exc)
+                    continue
+                for name in target_names:
+                    if isinstance(value, (_Ref, _Bound)):
+                        # an alias such as "p = os.path": usable later, not a value
+                        self.names[name] = value
+                        if name.isupper():
+                            forget([name], line, 'not a value')
+                            self.names[name] = value
+                        continue
+                    self.names[name] = value
+                    if name.isupper():
+                        if is_literal(value):
+                            result[name] = (value, line)
+                            unresolved.pop(name, None)
+                        else:
+                            forget([name], line, 'not a plain value')
+                continue
+            kind = STATEMENT_NAMES.get(type(node).__name__, type(node).__name__)
+            assigned = {sub.id for sub in ast.walk(node)
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store)}
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                assigned = {node.name}
+            assigned = sorted(assigned)
+            upper = [n for n in assigned if n.isupper()]
+            plan.warn('%s line %d: "%s" statement not run%s' % (
+                self.path, line, kind,
+                '; it sets ' + ', '.join(upper) if upper else ''))
+            forget(assigned, line, 'set inside a "%s" statement' % kind)
+        return result, unresolved
+
+
+def read_python_config(path, env, plan):
+    """Return ({NAME: (value, line)}, {NAME: (line, reason)}, env uses)."""
+    try:
+        with open(path, 'rb') as fh:
+            source = fh.read()
+    except OSError as exc:
+        plan.error('cannot read %s: %s' % (path, exc))
+        return {}, {}, []
+    try:
+        tree = ast.parse(source, filename=path)
+    except (SyntaxError, ValueError) as exc:
+        plan.error('%s is not valid Python for this interpreter: %s' % (path, exc))
+        return {}, {}, []
+    evaluator = ConfigEvaluator(os.path.abspath(path), env)
+    result, unresolved = evaluator.run(tree, plan)
+    return result, unresolved, evaluator.env_uses
+
+
+def strip_import_blocks(text):
+    for begin_marker, end_marker in ((BLOCK_BEGIN, BLOCK_END),) + LEGACY_BLOCKS:
+        while True:
+            begin = text.find(begin_marker)
+            end = text.find(end_marker, begin + 1) if begin != -1 else -1
+            if begin == -1 or end == -1:
+                break
+            end = text.find('\n', end)
+            end = len(text) if end == -1 else end + 1
+            text = text[:begin].rstrip('\n') + '\n' + text[end:]
+    return text
+
+
+def package_config_values(config_path):
+    """Static values of the package's config.py, without an earlier block."""
+    try:
+        with open(config_path, encoding='utf-8') as fh:
+            text = strip_import_blocks(fh.read())
+        tree = ast.parse(text, filename=config_path)
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+        return {}
+    result, _ = ConfigEvaluator(config_path, {}).run(tree, Plan())
+    return {name: value for name, (value, _) in result.items()}
+
+
+# ---------------------------------------------------------------------------
+# Classification
+# ---------------------------------------------------------------------------
+
+def load_app_settings(app_dir):
+    path = os.path.join(app_dir, 'powerdnsadmin', 'lib', 'settings.py')
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location('_pda_settings', path)
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:   # pragma: no cover - depends on the install
+        print('warning: cannot load %s: %s' % (path, exc), file=sys.stderr)
+        return None
+    return module.AppSettings
+
+
+def classify_env(name, value, origin, app_settings, known, plan, ctx):
+    dropped = DROPPED_DOCKER if ctx.docker else DROPPED_HOST
+    if name in dropped:
+        plan.row(name, 'not imported', shown(name, value), origin)
+        if ctx.docker or name != 'FLASK_CONF':
+            plan.warn('%s not imported: %s' % (name, dropped[name]))
+        return
+    if name in GUNICORN:
+        plan.row(name, 'gunicorn.conf.py (by hand)', repr(value), origin)
+        return
+    if name == 'AUTH_TRUSTED_PROXIES':
+        items = [i.strip() for i in value.split(',') if i.strip()]
+        plan.config[name] = items
+        plan.row(name, 'config.py', repr(items), origin)
+        return
+    if name in ENV_ONLY or is_secret(name):
+        plan.secrets[name] = value
+        plan.row(name, 'secrets.env', shown(name, value), origin)
+        return
+    if app_settings is None:
+        plan.secrets[name] = value
+        plan.row(name, 'secrets.env', shown(name, value), origin)
+        return
+    if name in known:
+        setting = name.lower()
+        try:
+            converted = app_settings.convert_type(setting, value)
+        except (ValueError, TypeError) as exc:
+            plan.error('%s: %s' % (name, exc))
+            return
+        if app_settings.types.get(setting) is bool \
+                and value.lower() not in ('true', 'false', '1', '0'):
+            plan.warn('%s=%r is read as %s by the application'
+                      % (name, value, converted))
+        plan.config[name] = converted
+        plan.row(name, 'config.py', repr(converted), origin)
+        return
+    plan.row(name, 'not imported', shown(name, value), origin)
+    plan.warn('%s is not read from the environment by PowerDNS-Admin '
+              '(lib/settings.py); skipped' % name)
+
+
+def classify_py(name, value, origin, app_settings, known, plan, ctx):
+    if name in DROPPED_CONFIG:
+        plan.row(name, 'not imported', shown(name, value), origin)
+        if not name.startswith('SQLA_DB_'):
+            plan.warn('%s not imported: %s' % (name, DROPPED_CONFIG[name]))
+        return
+    if name in ENV_READ_ONLY:
+        plan.row(name, 'not imported', shown(name, value), origin)
+        plan.warn('%s in a configuration file is not read by the application '
+                  '(it is read from the environment only); skipped' % name)
+        return
+    env_readable = name in ENV_ONLY or app_settings is None or name in known
+    if name in ('SECRET_KEY', 'SALT', 'SQLALCHEMY_DATABASE_URI') \
+            or (is_secret(name) and isinstance(value, str) and env_readable):
+        if not isinstance(value, str):
+            plan.row(name, 'not imported', shown(name, value), origin)
+            if value is not None:
+                plan.warn('%s is not a text value; set it by hand' % name)
+            return
+        plan.secrets[name] = value
+        plan.row(name, 'secrets.env', shown(name, value), origin)
+        return
+    if name in ctx.package_values and ctx.package_values[name] == value \
+            and type(ctx.package_values[name]) is type(value):
+        plan.row(name, 'same as the package', shown(name, value), origin)
+        return
+    plan.config[name] = value
+    plan.row(name, 'config.py', shown(name, value), origin)
+
+
+def classify(items, app_settings, plan, keep_default_salt, ctx):
+    known = set()
+    if app_settings is not None:
+        known = {name.upper() for name in app_settings.defaults}
+
+    for name in sorted(items):
+        item = items[name]
+        if not KEY_RE.match(name):
+            plan.warn('%r is not a valid variable name; skipped' % name)
+            continue
+        if item.kind == 'env':
+            if name in IGNORED_VARIABLES:
+                continue
+            classify_env(name, item.value, item.origin, app_settings, known,
+                         plan, ctx)
+        else:
+            classify_py(name, item.value, item.origin, app_settings, known,
+                        plan, ctx)
+
+    for name in sorted(ctx.unresolved):
+        where, reason = ctx.unresolved[name]
+        plan.row(name, 'not imported', 'not a constant', where)
+        if name in ('SECRET_KEY', 'SALT', 'SQLALCHEMY_DATABASE_URI'):
+            plan.actions.append(
+                '%s (%s) is computed by code that is not run here (%s). Find '
+                'its value and write it to secrets.env by hand: '
+                "%s='value'." % (name, where, reason, name))
+        elif name not in DROPPED_CONFIG:
+            plan.actions.append(
+                '%s (%s) is computed by code that is not run here (%s). Copy '
+                'the setting to /etc/powerdns-admin/config.py by hand if you '
+                'need it.' % (name, where, reason))
+
+    check_secrets(items, plan, keep_default_salt, ctx)
+    check_database(items, plan, ctx)
+    check_hosts(items, plan, ctx)
+
+
+def check_secrets(items, plan, keep_default_salt, ctx):
+    key_item = items.get('SECRET_KEY')
+    if key_item is None:
+        if 'SECRET_KEY' in ctx.unresolved:
+            pass                                 # reported as a "to do"
+        elif ctx.docker:
+            plan.warn('no SECRET_KEY in the container environment (it may come '
+                      'from a file given with FLASK_CONF). The key generated by '
+                      'the package is kept: users sign in again, outstanding '
+                      'email-confirmation links stop working.')
+        else:
+            plan.warn('no SECRET_KEY in the unit or the configuration file: the '
+                      'old installation used the built-in key of '
+                      'default_config.py, which this version refuses. The key '
+                      'generated by the package is kept: users sign in again, '
+                      'outstanding email-confirmation links stop working.')
+    else:
+        key = key_item.value
+        if not isinstance(key, str) or len(key.strip()) < 32 \
+                or key.strip() in PUBLISHED_SECRET_KEYS:
+            plan.unimport('SECRET_KEY', shown('SECRET_KEY', key))
+            plan.warn('the SECRET_KEY of %s is shorter than 32 characters or '
+                      'a published default; the application refuses it. The '
+                      'key generated by the package is kept: users sign in '
+                      'again, outstanding email-confirmation links stop '
+                      'working.' % ctx.what)
+
+    salt_item = items.get('SALT')
+    if salt_item is None:
+        if 'SALT' in ctx.unresolved:
+            pass                                 # reported as a "to do"
+        elif keep_default_salt:
+            plan.secrets['SALT'] = DEFAULT_SALT
+            plan.row('SALT', 'secrets.env', masked(DEFAULT_SALT), 'built-in')
+            plan.warn('SALT set to the built-in default of the application '
+                      '(--keep-default-salt). The application logs a warning '
+                      'at start; existing API keys keep working.')
+        else:
+            plan.warn('no SALT found in %s. %s used the built-in salt of '
+                      'default_config.py. Without the same SALT every '
+                      'existing API key stops working. Run again with '
+                      '--keep-default-salt to import the built-in value, or '
+                      'keep the generated one and create new API keys.'
+                      % (ctx.what, 'Unless a FLASK_CONF file set it, the '
+                         'container' if ctx.docker else 'It then'))
+    else:
+        salt = salt_item.value
+        if not isinstance(salt, str) or not SALT_RE.match(salt):
+            plan.unimport('SALT', shown('SALT', salt))
+            plan.error('SALT is not a valid bcrypt salt; the application would '
+                       'refuse to start')
+        elif salt == DEFAULT_SALT:
+            plan.warn('%s uses the published SALT. It is imported so that API '
+                      'keys keep working; the application logs a warning.'
+                      % ctx.what.capitalize())
+
+
+def describe_sqlite(path, ctx):
+    """Where the old SQLite file probably is, and whether it exists."""
+    if path in ('', ':memory:'):
+        return None, []
+    if os.path.isabs(path):
+        candidates = [path]
+        note = ''
+    else:
+        candidates = []
+        if ctx.old_app_dir:
+            candidates.append(os.path.join(ctx.old_app_dir, 'instance', path))
+        work = ctx.unit.working_directory if ctx.unit else None
+        base = work or ctx.old_app_dir
+        if base:
+            candidates.append(os.path.join(base, path))
+        note = (' A relative path is relative to the instance/ directory of '
+                'the application with Flask-SQLAlchemy 3 (current versions) '
+                'and to the working directory of the service with older '
+                'versions.')
+        if not candidates:
+            note += ' Give --old-app-dir to check where the file is.'
+    seen, unique = set(), []
+    for candidate in candidates:
+        candidate = os.path.normpath(candidate)
+        if candidate not in seen:
+            seen.add(candidate)
+            unique.append(candidate)
+    return note, unique
+
+
+def check_database(items, plan, ctx):
+    uri_item = items.get('SQLALCHEMY_DATABASE_URI')
+    uri = uri_item.value if uri_item is not None and isinstance(uri_item.value, str) else None
+    env_db = {n: items[n].value for n in DATABASE_VARIABLES
+              if n in items and items[n].kind == 'env'}
+    driver = (env_db.get('DATABASE_DRIVER') or '').lower()
+    sqlite_path = None
+    if uri is not None and uri.startswith('sqlite:'):
+        sqlite_path = uri[len('sqlite:///'):].split('?', 1)[0] \
+            if uri.startswith('sqlite:///') else uri
+        plan.unimport('SQLALCHEMY_DATABASE_URI', masked_uri(uri))
+    elif uri is None and driver == 'sqlite':
+        sqlite_path = env_db.get('DATABASE_NAME', '')
+        for name in sorted(env_db):
+            plan.unimport(name, shown(name, env_db[name]))
+
+    if sqlite_path is not None:
+        if ctx.docker:
+            plan.actions.append(
+                'The container used SQLite (%s, a path inside the container). '
+                'The package keeps its own URI (/var/lib/powerdns-admin/pda.db): '
+                'copy the database file there, see the migration guide.'
+                % sqlite_path)
+            return
+        note, candidates = describe_sqlite(sqlite_path, ctx)
+        if note is None:
+            plan.warn('the old installation used an in-memory or empty SQLite '
+                      'database name: there is no file to copy')
+            return
+        found = [c for c in candidates if os.path.isfile(c)]
+        where = '; '.join('%s: %s' % (c, 'found' if c in found else 'not found')
+                          for c in candidates) or 'no candidate path'
+        plan.actions.append(
+            'The old installation used SQLite (%s). Copy that file to '
+            '/var/lib/powerdns-admin/pda.db, see the migration guide. Checked: '
+            '%s.%s' % (sqlite_path, where, note))
+        if len(found) > 1:
+            plan.warn('several SQLite files match: %s. The service used only '
+                      'one of them; compare their dates (ls -l) and check with '
+                      'the running service (ls -l /proc/PID/fd).'
+                      % ', '.join(found))
+        elif not found:
+            plan.warn('the SQLite file was not found: look for it with '
+                      '"ls -l /proc/PID/fd" of the running service, or '
+                      '"find / -xdev -name \'*.db\'"')
+        return
+
+    if uri is not None and env_db:
+        plan.warn('both SQLALCHEMY_DATABASE_URI and DATABASE_* are set; the '
+                  'URI wins (lib/settings.py load_environment)')
+    if uri is not None and uri.startswith('postgres://'):
+        plan.actions.append(
+            'SQLALCHEMY_DATABASE_URI starts with "postgres://". Write '
+            '"postgresql://" in secrets.env (the scheme the application itself '
+            'uses for PostgreSQL, lib/settings.py DATABASE_DRIVER_SCHEMES).')
+    if uri is not None and '+psycopg2' in uri.split('://', 1)[0]:
+        plan.actions.append(
+            'SQLALCHEMY_DATABASE_URI names the psycopg2 driver. The package '
+            'ships psycopg 3: write "postgresql://" instead of '
+            '"postgresql+psycopg2://" in secrets.env (upstream CHANGELOG, '
+            '2026.11.2).')
+    if uri is None and not env_db and not ctx.docker \
+            and 'SQLALCHEMY_DATABASE_URI' not in ctx.unresolved:
+        exists = os.path.isfile('/data/powerdns-admin.db')
+        plan.warn('no database setting found. Versions 0.5.1 up to 2026.08.1 '
+                  'used sqlite:////data/powerdns-admin.db when nothing was set '
+                  '(upstream CHANGELOG); /data/powerdns-admin.db %s on this '
+                  'host. Older versions had another default: find the file the '
+                  'service has open (ls -l /proc/PID/fd).'
+                  % ('exists' if exists else 'does not exist'))
+
+
+def check_hosts(items, plan, ctx):
+    def value(name):
+        item = items.get(name)
+        if item is None or not isinstance(item.value, str):
+            return None
+        return item.value
+
+    if ctx.docker:
+        host = value('DATABASE_HOST')
+        uri = value('SQLALCHEMY_DATABASE_URI') or ''
+        if not host and uri and not uri.startswith('sqlite:'):
+            try:
+                host = urlsplit(uri).hostname
+            except ValueError:
+                host = None
+        if looks_like_service_name(host):
+            plan.actions.append(
+                'The database host "%s" looks like a Docker service name, which '
+                'does not resolve outside Docker. Change DATABASE_HOST (or the '
+                'URI) in secrets.env to an address reachable from this host.'
+                % host)
+        api = value('PDNS_API_URL')
+        if api:
+            try:
+                api_host = urlsplit(api).hostname
+            except ValueError:
+                api_host = None
+            if looks_like_service_name(api_host):
+                plan.actions.append(
+                    'PDNS_API_URL uses the host "%s", probably a Docker service '
+                    'name. Change it to an address reachable from this host.'
+                    % api_host)
+    plan.actions.append(
+        'The PowerDNS API URL may also be stored in the database (Settings > '
+        'Server). Check it after the first sign-in.')
+
+
+# ---------------------------------------------------------------------------
+# Gathering the sources
+# ---------------------------------------------------------------------------
+
+def read_text(path):
+    if path == '-':
+        return sys.stdin.read()
+    with open(path, encoding='utf-8') as fh:
+        return fh.read()
+
+
+def guess_app_dir(config_path):
+    directory = os.path.dirname(os.path.abspath(config_path))
+    if os.path.basename(directory) in ('configs', 'powerdnsadmin'):
+        return os.path.dirname(directory)
+    return None
+
+
+def resolve_app_relative(path, ctx):
+    """Flask resolves relative config paths against app.root_path, the
+    powerdnsadmin/ package directory (flask Config.from_pyfile)."""
+    if os.path.isabs(path):
+        return os.path.normpath(path)
+    if not ctx.old_app_dir:
+        return None
+    return os.path.normpath(os.path.join(ctx.old_app_dir, 'powerdnsadmin', path))
+
+
+def gather(args, plan, ctx):
+    """Return {name: Item} and the docker inspect object (or None)."""
+    items = {}
+    inspect = None
+    env = {}
+    env_origin = ''
+
+    if args.input is not None:
+        ctx.docker = True
+        ctx.what = 'the container'
+        try:
+            text = read_text(args.input)
+        except OSError as exc:
+            raise SystemExit('%s: %s' % (PROG, exc))
+        pairs, inspect = parse_docker_input(text, plan)
+        for name, value in pairs:
+            if name in env and env[name] != value:
+                plan.warn('%s is set more than once; the last value is used' % name)
+            env[name] = value
+        env = resolve_file_variables(env, args.secret_dir, plan, docker=True)
+        env_origin = 'container'
+        ctx.sources.append('Docker environment (%s)' % args.input)
+
+    if args.from_unit:
+        unit = UnitInfo()
+        for path in args.from_unit:
+            try:
+                text = read_text(path)
+            except OSError as exc:
+                raise SystemExit('%s: %s' % (PROG, exc))
+            parse_unit_text(text, unit, plan, path)
+            ctx.sources.append('systemd unit (%s)' % path)
+        ctx.unit = unit
+        ctx.exec_info = analyse_exec_start(unit)
+        env = resolve_file_variables(unit_environment(unit, plan),
+                                     args.secret_dir, plan, docker=False)
+        env_origin = 'unit'
+
+    ctx.old_app_dir = args.old_app_dir \
+        or (ctx.unit.working_directory if ctx.unit else None) \
+        or (guess_app_dir(args.from_config[0]) if args.from_config else None)
+    if ctx.old_app_dir:
+        ctx.old_app_dir = os.path.normpath(ctx.old_app_dir)
+
+    # Configuration files, in the order the application loads them.
+    config_files = []
+    if args.from_config:
+        config_files = list(args.from_config)
+        if ctx.unit is not None and 'FLASK_CONF' in env:
+            found = resolve_app_relative(env['FLASK_CONF'], ctx)
+            if found and all(os.path.abspath(f) != found for f in config_files):
+                plan.warn('the unit sets FLASK_CONF=%s (%s), which is not one of '
+                          'the files given with --from-config'
+                          % (env['FLASK_CONF'], found))
+    elif ctx.unit is not None:
+        wanted = []
+        if 'FLASK_CONF' in env:
+            wanted.append(('FLASK_CONF', env['FLASK_CONF']))
+        if ctx.exec_info and ctx.exec_info['app_config']:
+            wanted.append(('create_app(config=...)', ctx.exec_info['app_config']))
+        for label, value in wanted:
+            path = resolve_app_relative(value, ctx)
+            if path is None:
+                plan.actions.append(
+                    '%s=%s is relative to the powerdnsadmin/ directory of the '
+                    'old installation, which is not known: run again with '
+                    '--old-app-dir DIR or --from-config FILE.' % (label, value))
+            elif not os.path.isfile(path):
+                plan.actions.append(
+                    '%s=%s points to %s, which does not exist on this host: '
+                    'run again with --from-config FILE.' % (label, value, path))
+            else:
+                plan.info.append('configuration file found through %s: %s'
+                                 % (label, path))
+                config_files.append(path)
+        if not wanted:
+            plan.warn('the unit sets no FLASK_CONF and ExecStart has no '
+                      'create_app(config=...): the old service only used '
+                      'default_config.py and its environment')
+
+    for path in config_files:
+        values, unresolved, env_uses = read_python_config(path, env, plan)
+        short = os.path.basename(path)
+        ctx.config_files.append(path)
+        ctx.sources.append('configuration file (%s)' % path)
+        for line, name, used, where in env_uses:
+            source = env_origin or 'environment'
+            if where == 'unit':
+                plan.info.append('%s line %d reads the environment variable %s: '
+                                 'value taken from the %s' % (short, line, name, source))
+            else:
+                plan.info.append('%s line %d reads the environment variable %s: '
+                                 'not set in the %s, the default written in '
+                                 'the file is used%s'
+                                 % (short, line, name, source,
+                                    ' (None)' if used is None else ''))
+        for name, (value, line) in values.items():
+            items[name] = Item(value, 'py', '%s:%d' % (short, line))
+            ctx.unresolved.pop(name, None)
+        for name, (line, reason) in unresolved.items():
+            items.pop(name, None)
+            ctx.unresolved[name] = ('%s:%d' % (short, line), reason)
+
+    return items, env, env_origin, inspect
+
+
+def merge_environment(items, env, env_origin, app_settings, plan, ctx):
+    """The environment wins over the configuration files for the names the
+    application reads from it (lib/settings.py load_environment)."""
+    known = set()
+    if app_settings is not None:
+        known = {name.upper() for name in app_settings.defaults}
+    for name, value in env.items():
+        if name in IGNORED_VARIABLES:
+            continue
+        previous = items.get(name)
+        if previous is not None and previous.kind == 'py':
+            read_from_env = app_settings is None or name in known \
+                or name in ENV_ONLY or name == 'AUTH_TRUSTED_PROXIES'
+            if not read_from_env:
+                plan.warn('%s is set in the environment and in %s; the '
+                          'application only uses the file value'
+                          % (name, previous.origin))
+                continue
+            plan.info.append('%s: the environment value replaces the one of %s, '
+                             'as in the application' % (name, previous.origin))
+        items[name] = Item(value, 'env', env_origin)
+        ctx.unresolved.pop(name, None)
+
+
+# ---------------------------------------------------------------------------
+# Writing
+# ---------------------------------------------------------------------------
+
+def sh_quote(name, value, plan):
+    """VAR='value', readable by systemd EnvironmentFile= and by sh."""
+    if "'" in value or '\n' in value or '\r' in value or '\x00' in value:
+        plan.error('%s contains a quote, a line break or a NUL character and '
+                   'cannot be written to secrets.env; set it by hand' % name)
+        return None
+    if '\\' in value:
+        plan.warn('%s contains a backslash: check that the service reads it '
+                  'unchanged' % name)
+    return "%s='%s'" % (name, value)
+
+
+def new_secrets_text(old_text, plan, stamp, ctx):
+    lines = old_text.splitlines()
+    pending = dict(plan.secrets)
+    out = []
+    for line in lines:
+        match = re.match(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=', line)
+        if match and match.group(1) in pending:
+            name = match.group(1)
+            new = sh_quote(name, pending.pop(name), plan)
+            out.append(new if new is not None else line)
+        else:
+            out.append(line)
+    if pending:
+        out.append('')
+        out.append('# Imported by pda-import-config on %s' % stamp)
+        for name in sorted(pending):
+            new = sh_quote(name, pending[name], plan)
+            if new is not None:
+                out.append(new)
+    return '\n'.join(out) + '\n'
+
+
+def new_config_text(old_text, plan, stamp, ctx):
+    old_text = strip_import_blocks(old_text)
+    if not plan.config:
+        return old_text
+    block = ['', '%s (%s)' % (BLOCK_BEGIN, stamp),
+             '# Settings of the previous installation. They come last, so they',
+             '# replace the same names set above. Sources:']
+    for source in ctx.sources:
+        block.append('#   ' + source)
+    for name in sorted(plan.config):
+        block.append('%s = %r' % (name, plan.config[name]))
+    block.append(BLOCK_END)
+    return old_text.rstrip('\n') + '\n' + '\n'.join(block) + '\n'
+
+
+def write_file(path, text, stamp, group_name):
+    st = os.stat(path)
+    backup = path + BACKUP_INFIX + stamp
+    counter = 1
+    while os.path.exists(backup):
+        counter += 1
+        backup = '%s%s%s.%d' % (path, BACKUP_INFIX, stamp, counter)
+    shutil.copy2(path, backup)
+    os.chown(backup, st.st_uid, st.st_gid)
+    os.chmod(backup, st.st_mode & 0o7777)
+    try:
+        gid = grp.getgrnam(group_name).gr_gid
+    except KeyError:
+        gid = st.st_gid
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix='.pda-import.', dir=directory)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+        os.chown(tmp, 0, gid)
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return backup
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def print_old_installation(ctx):
+    print('Old installation (read only, nothing is changed there):')
+    print('  application directory: %s'
+          % (ctx.old_app_dir or 'unknown (use --old-app-dir)'))
+    unit = ctx.unit
+    if unit is not None:
+        if unit.files:
+            print('  unit files: %s' % ', '.join(unit.files))
+        print('  runs as: user %s, group %s' % (unit.user or '? (root)',
+                                               unit.group or '?'))
+        info = ctx.exec_info or {}
+        if info.get('kind'):
+            print('  started with: %s' % info['kind'])
+        for bind in info.get('bind') or []:
+            print('  gunicorn --bind: %s' % bind)
+        if info.get('workers'):
+            print('  gunicorn --workers: %s' % info['workers'])
+        if info.get('timeout'):
+            print('  gunicorn --timeout: %s' % info['timeout'])
+        if info.get('gunicorn_config'):
+            print('  gunicorn configuration file: %s (not read; copy bind and '
+                  'workers by hand if needed)' % info['gunicorn_config'])
+        for listen in unit.listen:
+            print('  socket unit ListenStream: %s' % listen)
+        for spec in unit.environment_files:
+            print('  EnvironmentFile: %s' % spec)
+    for path in ctx.config_files:
+        print('  configuration file (parsed, not run): %s' % path)
+    print('  The package listens on 127.0.0.1:9191 (gunicorn.conf.py). Point the')
+    print('  reverse proxy there, or see the guide for a Unix socket.')
+    print()
+
+
+def print_report(plan, inspect, ctx):
+    if inspect is not None:
+        config = inspect.get('Config') or {}
+        print('Container: %s, image %s' % (
+            (inspect.get('Name') or '?').lstrip('/'), config.get('Image', '?')))
+        mounts = inspect.get('Mounts') or []
+        if mounts:
+            print('Volumes and bind mounts (host side -> container side):')
+            for m in mounts:
+                print('  %s %s -> %s' % (m.get('Type', '?'),
+                                         m.get('Source') or m.get('Name') or '?',
+                                         m.get('Destination', '?')))
+        print()
+    if not ctx.docker:
+        print_old_installation(ctx)
+
+    width = max([len(r[0]) for r in plan.rows] + [8])
+    show_origin = not ctx.docker or bool(ctx.config_files)
+    if show_origin:
+        print('%-*s  %-28s  %-40s  %s' % (width, 'Variable', 'Destination',
+                                          'Value', 'From'))
+        for name, dest, value, origin in plan.rows:
+            print('%-*s  %-28s  %-40s  %s' % (width, name, dest, value, origin))
+    else:
+        print('%-*s  %-28s  %s' % (width, 'Variable', 'Destination', 'Value'))
+        for name, dest, value, origin in plan.rows:
+            print('%-*s  %-28s  %s' % (width, name, dest, value))
+    gunicorn = [(GUNICORN[r[0]][0], r[2]) for r in plan.rows
+                if r[0] in GUNICORN and r[1].startswith('gunicorn')]
+    if gunicorn:
+        print()
+        print('gunicorn.conf.py is not changed. The container used:')
+        for key, value in gunicorn:
+            print('  %s = %s' % (key, value))
+        print('The package listens on 127.0.0.1:9191 with 2 workers. Keep the '
+              'loopback address and put a reverse proxy in front.')
+    for msg in plan.info:
+        print('note: ' + msg)
+    for msg in plan.warnings:
+        print('warning: ' + msg)
+    for msg in plan.actions:
+        print('to do: ' + msg)
+    for msg in plan.errors:
+        print('error: ' + msg, file=sys.stderr)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description='Import the settings of a PowerDNS-Admin Docker container '
+                    'or manual installation into /etc/powerdns-admin/'
+                    'secrets.env and config.py.')
+    parser.add_argument('input', nargs='?',
+                        help='Docker: env file, "docker inspect" JSON, or - '
+                             'for standard input')
+    parser.add_argument('--from-unit', action='append', metavar='FILE',
+                        help='systemd unit of a manual installation, for '
+                             'example the output of "systemctl cat '
+                             'powerdns-admin.service" (may be repeated)')
+    parser.add_argument('--from-config', action='append', metavar='FILE',
+                        help='Python configuration file of a manual '
+                             'installation, parsed without being run (may be '
+                             'repeated; later files win)')
+    parser.add_argument('--old-app-dir', metavar='DIR',
+                        help='directory of the manual installation (default: '
+                             'WorkingDirectory= of the unit, or guessed from '
+                             'the configuration file path)')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='show what would be written, write nothing')
+    parser.add_argument('--conf-dir', default=DEFAULT_CONF_DIR,
+                        help='configuration directory (default %(default)s)')
+    parser.add_argument('--app-dir', default=DEFAULT_APP_DIR,
+                        help='directory of the package application, for the '
+                             'conversion rules (default %(default)s)')
+    parser.add_argument('--secret-dir',
+                        help='directory holding copies of the files named by '
+                             '*_FILE variables (matched by file name)')
+    parser.add_argument('--keep-default-salt', action='store_true',
+                        help='when no SALT was set, import the built-in salt so '
+                             'that API keys keep working')
+    args = parser.parse_args(argv)
+
+    if args.input is None and not args.from_unit and not args.from_config:
+        parser.error('give a Docker INPUT, --from-unit or --from-config')
+    if args.input is not None and args.from_unit:
+        parser.error('a Docker INPUT and --from-unit cannot be used together')
+    stdin_uses = [args.input] + (args.from_unit or []) + (args.from_config or [])
+    if stdin_uses.count('-') > 1:
+        parser.error('standard input (-) can only be used once')
+
+    plan = Plan()
+    ctx = Context()
+    secrets_path = os.path.join(args.conf_dir, 'secrets.env')
+    config_path = os.path.join(args.conf_dir, 'config.py')
+    ctx.package_values = package_config_values(config_path)
+
+    app_settings = load_app_settings(args.app_dir)
+    if app_settings is None:
+        plan.warn('%s not found: every environment setting goes to secrets.env '
+                  'unchanged' % os.path.join(args.app_dir,
+                                             'powerdnsadmin/lib/settings.py'))
+
+    items, env, env_origin, inspect = gather(args, plan, ctx)
+    merge_environment(items, env, env_origin, app_settings, plan, ctx)
+    classify(items, app_settings, plan, args.keep_default_salt, ctx)
+
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+
+    # Build the new texts first: quoting problems are errors too.
+    secrets_text = config_text = None
+    if os.path.isfile(secrets_path) and os.path.isfile(config_path):
+        try:
+            with open(secrets_path, encoding='utf-8') as fh:
+                secrets_text = new_secrets_text(fh.read(), plan, stamp, ctx)
+            with open(config_path, encoding='utf-8') as fh:
+                config_text = new_config_text(fh.read(), plan, stamp, ctx)
+        except OSError as exc:
+            plan.error('cannot read %s: %s' % (args.conf_dir, exc))
+    else:
+        for name, value in plan.secrets.items():
+            sh_quote(name, value, plan)
+        if not args.dry_run:
+            plan.error('%s or %s not found: install the powerdns-admin '
+                       'package first' % (secrets_path, config_path))
+
+    print_report(plan, inspect, ctx)
+
+    if plan.errors:
+        print('\nNothing written.', file=sys.stderr)
+        return 1
+    if args.dry_run:
+        print('\nDry run: nothing written. Secret values are not shown.')
+        return 0
+    if os.geteuid() != 0:
+        print('\n%s: run as root to write %s' % (PROG, args.conf_dir),
+              file=sys.stderr)
+        return 1
+
+    written = []
+    if plan.secrets:
+        written.append((secrets_path,
+                        write_file(secrets_path, secrets_text, stamp, APP_GROUP)))
+    if config_text is not None:
+        with open(config_path, encoding='utf-8') as fh:
+            current = fh.read()
+        if config_text != current:
+            written.append((config_path,
+                            write_file(config_path, config_text, stamp, APP_GROUP)))
+    print()
+    for path, backup in written:
+        print('written: %s (previous version: %s)' % (path, backup))
+    if not written:
+        print('nothing to write')
+    print('Next: systemctl restart powerdns-admin, then journalctl -u powerdns-admin')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

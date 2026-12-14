@@ -8,6 +8,9 @@ Layout
 
   /opt/powerdns-admin/              application code, prebuilt web assets
   /opt/powerdns-admin/venv/         private Python environment (do not edit)
+  /opt/powerdns-admin/python/       included Python 3.13 interpreter, on
+                                    Debian 12 and Ubuntu 22.04 only (see
+                                    "Python" below)
   /etc/powerdns-admin/config.py     application settings (conffile)
   /etc/powerdns-admin/gunicorn.conf.py
                                     listen address, workers (conffile)
@@ -22,13 +25,16 @@ Layout
   /usr/sbin/powerdns-admin-init     creates the first administrator
   /usr/sbin/powerdns-admin-flask    runs the "flask" command line as the
                                     service user (db current, db upgrade...)
-  /usr/sbin/pda-import-docker-env   imports the settings of a Docker container
+  /usr/sbin/pda-import-config       imports the settings of a Docker container
+                                    or of a manual installation (former
+                                    name pda-import-docker-env, kept as a
+                                    link)
 
 First steps
 -----------
 
 The service is enabled and started at installation. It listens on
-127.0.0.1:9191 only.
+127.0.0.1:9191 and, when the machine has IPv6, [::1]:9191. Nothing else.
 
   systemctl status powerdns-admin
   journalctl -u powerdns-admin
@@ -78,7 +84,8 @@ run (exit code 3) when the database already has a user.
 Security defaults
 -----------------
 
-  Listen address    127.0.0.1:9191 only (gunicorn.conf.py). The BIND_ADDRESS
+  Listen address    loopback only, 127.0.0.1:9191 and [::1]:9191
+                    (gunicorn.conf.py). The BIND_ADDRESS
                     and PORT settings of the application are only used by
                     the upstream development server, not by the service.
   SECRET_KEY, SALT  random, generated at installation (secrets.env). The
@@ -203,7 +210,13 @@ If you still want the application to answer directly on the network, for
 example on a trusted internal network, set in
 /etc/powerdns-admin/gunicorn.conf.py:
 
-  bind = '0.0.0.0:9191'
+  bind = '[::]:9191'
+
+This listens on every address of the machine, IPv4 and IPv6 (on Linux an
+IPv6 wildcard socket also accepts IPv4 unless net.ipv6.bindv6only is 1).
+For IPv4 only, use '0.0.0.0:9191'. For chosen addresses, give a list:
+
+  bind = ['192.0.2.10:9191', '[2001:db8::10]:9191']
 
 then run "systemctl restart powerdns-admin".
 
@@ -229,11 +242,35 @@ Migrating from Docker
 ---------------------
 
 See /usr/share/doc/powerdns-admin/migrate-from-docker.md. In short: stop
-the container, import its environment with pda-import-docker-env (keeps its
+the container, import its environment with pda-import-config (keeps its
 SECRET_KEY and SALT, so sessions and API keys stay valid), copy or point
 to the database, start the service, which applies the migrations, and
 delete /etc/powerdns-admin/initial-admin-password (it belongs to the
 database created at installation, not to the imported one).
+
+Migrating from a manual installation
+------------------------------------
+
+See /usr/share/doc/powerdns-admin/migrate-from-source.md. In short: stop
+and disable the old service, and move its unit files out of
+/etc/systemd/system (the upstream examples use the same unit name,
+powerdns-admin.service, which would hide the package unit), install the
+package, import the settings with
+
+  pda-import-config --dry-run --from-unit unit.txt
+  pda-import-config --from-unit unit.txt
+
+(unit.txt is the output of "systemctl cat powerdns-admin.service"; the
+configuration file named by FLASK_CONF is parsed, never run), copy the
+SQLite file or keep the MySQL/PostgreSQL database, point the web server to
+127.0.0.1:9191 and to /opt/powerdns-admin/powerdnsadmin/static/, start
+the service.
+
+An old installation in /opt/powerdns-admin must be moved away before the
+package is installed: the package uses that directory.
+
+Imported databases and sign-up
+------------------------------
 
 The package sets SIGNUP_ENABLED = False in config.py. An imported database
 in which sign-up was never saved from the web interface therefore gets
@@ -247,10 +284,39 @@ database migrations and starts the service again. Back up the database
 before upgrading (copy /var/lib/powerdns-admin/pda.db while the service is
 stopped, or use mysqldump / pg_dump).
 
-The private Python environment is built for one Python minor version
-(3.13 on Debian 13, 3.12 on Ubuntu 24.04). After upgrading the distribution
-to a release with another Python version, install the package built for the
-new release.
+After upgrading the distribution (for example Debian 12 to 13 or Ubuntu
+22.04 to 24.04), put the new codename in
+/etc/apt/sources.list.d/powerdns-admin.list, then run "apt update" and
+"apt upgrade": the package built for the new release has a higher version
+and replaces the old one. The Ubuntu release upgrade disables third-party
+sources; enable this one again with the new codename.
+
+Python
+------
+
+PowerDNS-Admin requires Python 3.12 to 3.14. The private environment uses:
+
+  Debian 13      the system Python 3.13 (package python3.13)
+  Ubuntu 24.04   the system Python 3.12 (package python3.12)
+  Debian 12      an included Python 3.13 in /opt/powerdns-admin/python
+  Ubuntu 22.04   an included Python 3.13 in /opt/powerdns-admin/python
+
+Debian 12 (Python 3.11) and Ubuntu 22.04 (Python 3.10) are too old, so
+their packages carry a prebuilt CPython from the python-build-standalone
+project (https://github.com/astral-sh/python-build-standalone), pinned to
+one release and checked against its SHA-256 when the package is built. It
+is used by the application and the package tools only; the system Python
+is not changed. Its version, source and checksum, and the licenses of the
+libraries built into it (OpenSSL, SQLite, zlib...), are listed in
+/usr/share/doc/powerdns-admin/bundled-python-packages.txt.
+
+Security fixes for the included interpreter, like those for the Python
+packages of the environment, arrive with new builds of this package, not
+through Debian or Ubuntu updates.
+
+With a system Python, the environment stops working if that Python minor
+version is removed (distribution upgrade): install the package built for
+the new release, as described above.
 
 Removal
 -------
@@ -259,4 +325,4 @@ Removal
                               secrets, initial-admin-password and the
                               powerdns-admin user
   apt purge powerdns-admin    deletes all of them, and the backups written
-                              by pda-import-docker-env
+                              by pda-import-config

@@ -14,6 +14,13 @@ Comment:
  files themselves are inside each package's *.dist-info directory in the
  virtual environment. Font Awesome Free fonts are under the SIL OFL 1.1,
  its CSS under the MIT license.
+ .
+ On Debian 12 and Ubuntu 22.04 only, the package also contains a CPython
+ interpreter under /opt/powerdns-admin/python, a prebuilt binary of the
+ python-build-standalone project
+ (https://github.com/astral-sh/python-build-standalone). Its exact version,
+ download address and SHA-256 are in bundled-python-packages.txt. See the
+ Files paragraph for opt/powerdns-admin/python/* below.
 
 Files: *
 Copyright: 2016 Khanh Ngo
@@ -21,9 +28,43 @@ Copyright: 2016 Khanh Ngo
            2025 Tyler Todd
 License: MIT
 
+Files: opt/powerdns-admin/python/*
+Copyright: Python Software Foundation and the other holders named in
+           /opt/powerdns-admin/python/lib/python3.13/LICENSE.txt;
+           the authors of the libraries listed in the comment
+License: PSF-2.0
+Comment:
+ Debian 12 and Ubuntu 22.04 packages only. CPython, built by the
+ python-build-standalone project. The interpreter and its modules contain,
+ statically linked, the following libraries, each under its own license
+ (as declared in the project's pythonbuild/downloads.json):
+ .
+   OpenSSL 3            Apache-2.0, /usr/share/common-licenses/Apache-2.0
+   SQLite               public domain
+   zlib                 Zlib
+   bzip2                bzip2-1.0.6 (BSD-like)
+   xz (liblzma)         0BSD
+   libffi               MIT
+   expat                MIT
+   mpdecimal            BSD-2-Clause
+   libuuid              BSD-3-Clause
+   libedit              BSD-3-Clause
+   ncurses              X11 (MIT-like)
+ .
+ GNU readline and GDBM are not used. The Tk module (Tcl/Tk and X11
+ libraries) and the dbm module linked to Berkeley DB are removed from this
+ copy.
+
 Files: debian/*
 Copyright: 2026 Florian Mifsud <contact@florianmifsud.fr>
 License: MIT
+
+License: PSF-2.0
+ The full text of the Python Software Foundation License Version 2, with
+ the earlier BeOpen, CNRI and CWI license terms that apply to older parts
+ of Python, is installed with the interpreter in
+ /opt/powerdns-admin/python/lib/python3.13/LICENSE.txt and published at
+ https://docs.python.org/3/license.html
 
 License: MIT
  Permission is hereby granted, free of charge, to any person obtaining a copy

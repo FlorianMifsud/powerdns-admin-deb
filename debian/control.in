@@ -19,5 +19,6 @@ Description: web interface for the PowerDNS Authoritative Server
  prebuilt web assets. It runs as the systemd service powerdns-admin, listens
  on 127.0.0.1:9191 and uses an SQLite database in /var/lib/powerdns-admin by
  default. MySQL/MariaDB and PostgreSQL are supported.
+ @BUNDLED_PYTHON_LINE@
  .
  This is not an official package of the PowerDNS-Admin project.

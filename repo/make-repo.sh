@@ -4,9 +4,11 @@
 # Usage:
 #   make-repo.sh DEB_DIR OUTPUT_DIR
 #
-# DEB_DIR     directory holding powerdns-admin_*~trixieN_amd64.deb and
-#             powerdns-admin_*~nobleN_amd64.deb (more than one version per
-#             distribution is fine, apt picks the highest)
+# DEB_DIR     directory holding the packages built by build.sh, named
+#             powerdns-admin_<upstream>-<rev>~<release tag>.<codename>N_amd64.deb,
+#             for example powerdns-admin_2026.11.3-1~deb12.bookworm1_amd64.deb
+#             (more than one version per distribution is fine, apt picks
+#             the highest). A distribution without a package is skipped.
 # OUTPUT_DIR  directory to create; its content can be served as is
 #             (GitHub Pages, any static web server)
 #
@@ -34,7 +36,7 @@ set -euo pipefail
 
 DEB_DIR="${1:-}"
 OUTPUT="${2:-}"
-DISTROS=(trixie noble)
+DISTROS=(bookworm trixie jammy noble)
 COMPONENT=main
 ARCH=amd64
 REPO_ORIGIN="${REPO_ORIGIN:-powerdns-admin-deb}"
@@ -93,7 +95,7 @@ touch "$OUTPUT/.nojekyll"
 found_any=0
 for distro in "${DISTROS[@]}"; do
     shopt -s nullglob
-    debs=("$DEB_DIR"/powerdns-admin_*~"${distro}"[0-9]*_"${ARCH}".deb)
+    debs=("$DEB_DIR"/powerdns-admin_*~*."${distro}"[0-9]*_"${ARCH}".deb)
     shopt -u nullglob
     if [[ ${#debs[@]} -eq 0 ]]; then
         echo "note: no package for $distro, suite skipped"
@@ -144,6 +146,6 @@ EOF
     echo "suite $distro: ${#debs[@]} package file(s)"
 done
 
-[[ $found_any -eq 1 ]] || die "no powerdns-admin_*~{trixie,noble}N_amd64.deb in $DEB_DIR"
+[[ $found_any -eq 1 ]] || die "no powerdns-admin_*~*.{$(IFS=,; echo "${DISTROS[*]}")}N_amd64.deb in $DEB_DIR"
 
 echo "Repository written to $OUTPUT (signed with $KEY_ID)"

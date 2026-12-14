@@ -61,7 +61,7 @@ imported data:
 If the container had no `SALT` variable and no `FLASK_CONF` file setting
 it, it used the built-in salt `$2b$12$yLUMTIfl21FKJQpTkRQXCu`. The
 application accepts that value with a warning in the log. Keep it if your
-API keys must keep working (`pda-import-docker-env --keep-default-salt`), or
+API keys must keep working (`pda-import-config --keep-default-salt`), or
 keep the new salt and create new API keys.
 
 If the container's `SECRET_KEY` is shorter than 32 characters or one of the
@@ -149,8 +149,11 @@ started in step 9.
 Preview the import. Nothing is written and secret values are masked:
 
 ```sh
-pda-import-docker-env --dry-run container.json
+pda-import-config --dry-run container.json
 ```
+
+`pda-import-config` was called `pda-import-docker-env` before; the old name
+still works.
 
 ## 6. Stop the container and back up
 
@@ -175,8 +178,9 @@ Back up the database now:
 ## 7. Import the settings
 
 ```sh
-pda-import-docker-env container.json                          # or the .env file
-pda-import-docker-env --secret-dir secrets container.json     # with *_FILE variables
+pda-import-config container.json                          # or the .env file
+pda-import-config --secret-dir secrets container.json     # with *_FILE variables
+pda-import-config --from-config flask_conf.py container.json   # with a FLASK_CONF file
 ```
 
 The tool:
@@ -187,10 +191,13 @@ The tool:
 - writes the other application settings to a block at the end of
   `/etc/powerdns-admin/config.py`, converted with the application's own
   rules (a second run replaces the block);
-- keeps a copy of both files (`*.before-docker-import.<time>`);
+- keeps a copy of both files (`*.before-import.<time>`);
 - does not import a SQLite URI that points inside the container, `FLASK_CONF`,
   `PDA_ALLOW_INSECURE_SECRETS`, `FLASK_DEBUG`, or the variables set by the
   image;
+- with `--from-config`, also reads the `FLASK_CONF` file without running it
+  (see [migrate-from-source.md](migrate-from-source.md), step 7); the
+  container's environment wins over it, as in the container;
 - only reports the gunicorn settings.
 
 Read its warnings and "to do" lines. Then, by hand:
@@ -199,7 +206,8 @@ Read its warnings and "to do" lines. Then, by hand:
    resolve on the host. Change `DATABASE_HOST` (or the host in
    `SQLALCHEMY_DATABASE_URI`) in `secrets.env` to an address reachable from
    the host.
-2. **FLASK_CONF file**: copy the settings you need from `flask_conf.py` to
+2. **FLASK_CONF file**: if you did not pass it with `--from-config`, copy
+   the settings you need from `flask_conf.py` to
    `/etc/powerdns-admin/config.py`. Values from `secrets.env` win over
    `config.py`.
 3. **Gunicorn**: if you need more workers, set `workers` in

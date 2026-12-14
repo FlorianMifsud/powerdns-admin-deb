@@ -13,17 +13,25 @@ packaging problems here, and application problems upstream.
 
 ## Supported distributions
 
-| Distribution        | Codename | Python | Architecture |
-|---------------------|----------|--------|--------------|
-| Debian 13           | trixie   | 3.13   | amd64        |
-| Ubuntu 24.04 LTS    | noble    | 3.12   | amd64        |
+| Distribution        | Codename | Python                | Architecture |
+|---------------------|----------|-----------------------|--------------|
+| Debian 12           | bookworm | 3.13, included        | amd64        |
+| Debian 13           | trixie   | 3.13, from the system | amd64        |
+| Ubuntu 22.04 LTS    | jammy    | 3.13, included        | amd64        |
+| Ubuntu 24.04 LTS    | noble    | 3.12, from the system | amd64        |
 
-Debian 12 (bookworm) is not supported: it ships Python 3.11, and
-PowerDNS-Admin requires Python 3.12 or newer.
+PowerDNS-Admin requires Python 3.12 to 3.14. Debian 12 ships Python 3.11
+and Ubuntu 22.04 ships Python 3.10, so their packages include a Python 3.13
+interpreter in `/opt/powerdns-admin/python`, used by the application only.
+It is a prebuilt CPython from the
+[python-build-standalone](https://github.com/astral-sh/python-build-standalone)
+project, pinned to one release and checked against its SHA-256 at build
+time. It does not replace or change the system Python. Security fixes for
+it arrive with new builds of this package, not through Debian or Ubuntu
+updates.
 
-Each package contains a Python virtual environment built for the Python
-version of its distribution, so a package only works on the distribution it
-was built for.
+Each package contains a Python virtual environment built for its
+distribution, so a package only works on the distribution it was built for.
 
 ## Installation
 
@@ -54,13 +62,21 @@ sudo rm /etc/powerdns-admin/initial-admin-password   # after changing the passwo
 Then enter the URL and API key of your PowerDNS server in
 **Settings > Server**.
 
-Coming from the Docker image? See [docs/migrate-from-docker.md](docs/migrate-from-docker.md).
+Moving an existing installation to the package:
+
+- from the upstream Docker image: [docs/migrate-from-docker.md](docs/migrate-from-docker.md);
+- from a manual installation (`git clone`, virtual environment,
+  `configs/production.py`): [docs/migrate-from-source.md](docs/migrate-from-source.md).
+
+The same guides, and pages on configuration and troubleshooting, are in
+the [wiki](https://github.com/FlorianMifsud/powerdns-admin-deb/wiki).
 
 ## What gets installed
 
 | Path | Content |
 |------|---------|
 | `/opt/powerdns-admin/` | application, virtual environment (`venv/`), prebuilt web assets |
+| `/opt/powerdns-admin/python/` | included Python interpreter (Debian 12 and Ubuntu 22.04 only) |
 | `/etc/powerdns-admin/config.py` | application settings |
 | `/etc/powerdns-admin/gunicorn.conf.py` | listen address, number of workers |
 | `/etc/powerdns-admin/secrets.env` | `SECRET_KEY` and `SALT`, generated at installation |
@@ -69,7 +85,7 @@ Coming from the Docker image? See [docs/migrate-from-docker.md](docs/migrate-fro
 | `powerdns-admin.service` | systemd unit, runs as the `powerdns-admin` user |
 | `/usr/sbin/powerdns-admin-init` | creates the first administrator on an empty database |
 | `/usr/sbin/powerdns-admin-flask` | runs the `flask` command line as the service user |
-| `/usr/sbin/pda-import-docker-env` | imports the environment of a Docker container |
+| `/usr/sbin/pda-import-config` | imports the settings of a Docker container or a manual installation (former name `pda-import-docker-env` kept as a link) |
 
 `SECRET_KEY` (32 random bytes, hex), `SALT` (bcrypt) and the first
 administrator's password are generated on the machine at first
@@ -133,10 +149,14 @@ The service is stopped, the new version installed, the database migrated
 and the service started again. Your configuration and secrets are kept.
 Back up the database before upgrading.
 
-After a distribution upgrade (for example Ubuntu 24.04 to a later release),
-the Python version changes and the installed package stops working until a
-package for the new release is installed. Only the distributions listed
-above are built.
+After a distribution upgrade (for example Debian 12 to 13, or Ubuntu 22.04
+to 24.04), install the package built for the new release: put the new
+codename in `/etc/apt/sources.list.d/powerdns-admin.list` (the Ubuntu
+release upgrade disables third-party sources, enable it again), then run
+`sudo apt update && sudo apt upgrade`. Package versions are ordered so that
+the package of the newer release always wins. Until then, a package that
+uses the system Python stops working when that Python is replaced. Only the
+distributions listed above are built.
 
 ## Removal
 
@@ -166,15 +186,21 @@ docker run --rm -v "$PWD/out:/debs:ro" -v "$PWD:/packaging:ro" \
   debian:trixie bash /packaging/test.sh /debs
 ```
 
-`upstream/` is a checkout of the PowerDNS-Admin release to package. Use
-`ubuntu:24.04` and `noble` for Ubuntu. `repo/make-repo.sh` builds the signed
-apt repository; `.github/workflows/build.yml` does all of it daily.
+`upstream/` is a checkout of the PowerDNS-Admin release to package. For the
+other distributions, use `debian:bookworm` and `bookworm`, `ubuntu:22.04`
+and `jammy`, `ubuntu:24.04` and `noble`. `repo/make-repo.sh` builds the
+signed apt repository; `.github/workflows/build.yml` does all of it daily.
+
+Package versions look like `2026.11.3-1~deb12.bookworm1`,
+`2026.11.3-1~deb13.trixie1`, `2026.11.3-1~ubuntu22.04.jammy1` and
+`2026.11.3-1~ubuntu24.04.noble1`.
 
 ## License
 
 PowerDNS-Admin is distributed under the MIT license. The packaging files in
 this repository are under the MIT license too. The bundled Python and
-JavaScript components keep their own licenses, listed in
+JavaScript components, and the included Python interpreter on Debian 12 and
+Ubuntu 22.04, keep their own licenses, listed in
 `/usr/share/doc/powerdns-admin/`.
 
 Maintainer: Florian Mifsud <contact@florianmifsud.fr>

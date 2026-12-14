@@ -1,25 +1,29 @@
-# Build, test and publish the powerdns-admin packages.
+# Build and test the powerdns-admin packages.
 #
-# Runs every day and on demand. When the latest upstream release (or the
-# given tag) is not yet published, it builds one .deb per distribution in a
-# container of that distribution, runs test.sh on each in a fresh container,
-# then publishes a signed apt repository to GitHub Pages.
+# Runs on every push and pull request that touches the packaging, and on
+# demand. It builds one .deb per distribution in a container of that
+# distribution and runs test.sh on each in a fresh container. The packages
+# are kept as workflow artifacts.
 #
-# Repository settings needed (no secret is stored in this file):
-#   Settings > Pages > Source: GitHub Actions
-#   Secrets:   APT_SIGNING_KEY             ASCII-armored private signing key
-#              APT_SIGNING_KEY_PASSPHRASE  its passphrase (optional)
-#   Variables: APT_REPO_URL   public URL of the repository, used to read the
-#                             published version (e.g. https://repo.florianmifsud.fr/powerdns-admin)
-#              MAINTAINER     "Name <email>" written in the packages
-#              DEB_REVISION   Debian revision, default 1; raise it to republish
-#                             the same upstream version with packaging changes
+# This workflow does not publish. The apt repository at
+# https://repo.florianmifsud.fr/powerdns-admin is signed and published by
+# the maintainer from a machine that holds the signing key, so that the key
+# is never stored on a third-party service.
+#
+# Variables (optional):
+#   APT_REPO_URL   public URL of the repository, used to read the published
+#                  version (default https://repo.florianmifsud.fr/powerdns-admin)
+#   MAINTAINER     "Name <email>" written in the packages
+#   DEB_REVISION   Debian revision, default 1
 
 name: build
 
 on:
-  schedule:
-    - cron: '23 4 * * *'
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', 'wiki/**', '*.md']
+  pull_request:
+    paths-ignore: ['docs/**', 'wiki/**', '*.md']
   workflow_dispatch:
     inputs:
       upstream_ref:
@@ -27,7 +31,7 @@ on:
         required: false
         default: ''
       force:
-        description: 'Build and publish even if this version is already published'
+        description: 'Build even if this version is already published'
         type: boolean
         default: false
 
@@ -35,7 +39,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-and-publish
+  group: build-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -98,8 +102,12 @@ jobs:
       fail-fast: true
       matrix:
         include:
+          - distro: bookworm
+            image: debian:bookworm
           - distro: trixie
             image: debian:trixie
+          - distro: jammy
+            image: ubuntu:22.04
           - distro: noble
             image: ubuntu:24.04
     env:
@@ -160,55 +168,3 @@ jobs:
           path: out/*.deb
           if-no-files-found: error
           retention-days: 30
-
-  publish:
-    needs: [check, build]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      - name: Check out the packaging
-        uses: actions/checkout@v4
-        with:
-          path: packaging
-          persist-credentials: false
-
-      - name: Fetch the packages
-        uses: actions/download-artifact@v4
-        with:
-          pattern: deb-*
-          merge-multiple: true
-          path: debs
-
-      - name: Install repository tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends apt-utils gnupg xz-utils
-
-      - name: Build the signed repository
-        env:
-          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
-          APT_SIGNING_KEY_PASSPHRASE: ${{ secrets.APT_SIGNING_KEY_PASSPHRASE }}
-          MARKER: ${{ needs.check.outputs.marker }}
-        run: |
-          set -euo pipefail
-          bash packaging/repo/make-repo.sh debs site
-          printf '%s\n' "$MARKER" > site/version.txt
-          cp packaging/README.md site/README.md
-
-      - name: Configure Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload the site
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: site
-
-      - name: Deploy
-        id: deploy
-        uses: actions/deploy-pages@v4

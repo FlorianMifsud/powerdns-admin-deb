@@ -10,8 +10,11 @@
 #   docker run --rm -v "$PWD/out:/debs:ro" -v "$PWD/packaging:/packaging:ro" \
 #     ubuntu:24.04 bash /packaging/test.sh /debs
 #
+# Same with debian:bookworm and ubuntu:22.04.
+#
 # The argument is a .deb file or a directory; in a directory, the package
-# whose version matches the container's codename is used.
+# whose version names the container's codename is used
+# (powerdns-admin_<upstream>-<rev>~<release tag>.<codename><N>_amd64.deb).
 #
 # Exit codes: 0 all checks passed, 1 at least one check failed,
 #             2 usage or environment error.
@@ -91,10 +94,10 @@ CODENAME="${VERSION_CODENAME:-}"
 
 if [[ -d "$ARG" ]]; then
     shopt -s nullglob
-    candidates=("$ARG"/powerdns-admin_*~"${CODENAME}"[0-9]*_amd64.deb)
+    candidates=("$ARG"/powerdns-admin_*~*."${CODENAME}"[0-9]*_amd64.deb)
     shopt -u nullglob
     [[ ${#candidates[@]} -eq 1 ]] \
-        || usage "expected exactly one powerdns-admin_*~${CODENAME}N_amd64.deb in $ARG, found ${#candidates[@]}"
+        || usage "expected exactly one powerdns-admin_*~*.${CODENAME}N_amd64.deb in $ARG, found ${#candidates[@]}"
     DEB="${candidates[0]}"
 else
     DEB="$ARG"
@@ -174,18 +177,37 @@ check "sign-up is disabled (effective setting)" \
     sh -c "printf '%s' '$STATE_AFTER_INSTALL' | grep -q 'signup_enabled=False'"
 
 # ---------------------------------------------------------------------------
-# 3. Shared libraries of the virtual environment
+# 3. Interpreter and shared libraries (venv, and the bundled interpreter in
+#    /opt/powerdns-admin/python on Debian 12 and Ubuntu 22.04)
 # ---------------------------------------------------------------------------
+
+VENV_PY_REAL="$(readlink -f "$APP_DIR/venv/bin/python")"
+echo "venv interpreter: $VENV_PY_REAL"
+# Supported range from upstream app-support.json (requires_python >=3.12,<3.15).
+check "venv interpreter is Python 3.12 to 3.14" \
+    "$APP_DIR/venv/bin/python" -I -c 'import sys; sys.exit(0 if (3, 12) <= sys.version_info[:2] <= (3, 14) else 1)'
+
+if [[ -d "$APP_DIR/python" ]]; then
+    check "venv is based on the bundled interpreter in $APP_DIR/python" \
+        "$APP_DIR/venv/bin/python" -I -c "import sys; sys.exit(0 if sys.base_prefix == '$APP_DIR/python' else 1)"
+    DEPENDS_FIELD="$(dpkg-query -W -f='${Depends}' powerdns-admin)"
+    if printf '%s' "$DEPENDS_FIELD" | grep -Eq '(^|, )(lib)?python[0-9]'; then
+        fail "package with a bundled interpreter does not depend on a python3.x package ($DEPENDS_FIELD)"
+    else
+        pass "package with a bundled interpreter does not depend on a python3.x package"
+    fi
+fi
 
 : > "$T/ldd.log"
 while IFS= read -r -d '' so; do
     ldd "$so" 2>&1 | sed "s|^|$so: |" >> "$T/ldd.log" || true
-done < <(find "$APP_DIR/venv" -type f \( -name '*.so' -o -name '*.so.*' \) -print0)
+done < <(find "$APP_DIR" -type f \( -name '*.so' -o -name '*.so.*' \) -print0)
+ldd "$VENV_PY_REAL" 2>&1 | sed "s|^|$VENV_PY_REAL: |" >> "$T/ldd.log" || true
 if grep -q 'not found' "$T/ldd.log"; then
     grep 'not found' "$T/ldd.log"
-    fail "every shared library of the venv resolves (ldd)"
+    fail "every shared library of the interpreter and the venv resolves (ldd)"
 else
-    pass "every shared library of the venv resolves (ldd)"
+    pass "every shared library of the interpreter and the venv resolves (ldd)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -363,11 +385,17 @@ fi
 # Listening on the loopback address only (port 9191 = 0x23E7).
 if awk 'NR > 1 && $4 == "0A" { print $2 }' /proc/net/tcp /proc/net/tcp6 2>/dev/null \
         | grep -i ':23E7$' > "$T/listen.txt" \
-   && [[ "$(sort -u "$T/listen.txt")" == "0100007F:23E7" ]]; then
-    pass "listens on 127.0.0.1:9191 only"
+   && ! grep -qivE '^(0100007F|00000000000000000000000001000000):23E7$' "$T/listen.txt" \
+   && grep -qi '^0100007F:23E7$' "$T/listen.txt"; then
+    pass "listens on the loopback addresses only, port 9191 ($(sort -u "$T/listen.txt" | wc -l) address(es))"
 else
     cat "$T/listen.txt" 2>/dev/null || true
-    fail "listens on 127.0.0.1:9191 only"
+    fail "listens on the loopback addresses only, port 9191"
+fi
+# With IPv6 available, the service must also answer on [::1].
+if [[ -e /proc/net/if_inet6 ]] && grep -q '^00000000000000000000000000000001 ' /proc/net/if_inet6; then
+    check "answers on [::1]:9191" \
+        sh -c "grep -qi '^00000000000000000000000001000000:23E7$' '$T/listen.txt'"
 fi
 
 # ---------------------------------------------------------------------------
@@ -613,8 +641,13 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 9b. pda-import-docker-env, on a copy of the configuration directory
+# 9b. pda-import-config with a Docker environment, called by its former
+#     name pda-import-docker-env (symbolic link), on a copy of the
+#     configuration directory
 # ---------------------------------------------------------------------------
+
+check "pda-import-docker-env is a link to pda-import-config" \
+    sh -c "[ \"\$(readlink /usr/sbin/pda-import-docker-env)\" = pda-import-config ]"
 
 IMP="$T/import-conf"
 rm -rf "$IMP"; mkdir -p "$IMP"
@@ -660,15 +693,137 @@ check "import: container SQLite URI not imported" \
 check "import: FLASK_CONF and GUNICORN_WORKERS not imported" \
     sh -c "! grep -Eq '^[[:space:]]*(FLASK_CONF|GUNICORN_WORKERS)[[:space:]]*=' '$IMP/secrets.env' '$IMP/config.py'"
 check "import: one imported block in config.py, SIGNUP_ENABLED = True" \
-    sh -c "[ \"\$(grep -c '^# BEGIN settings imported from Docker' '$IMP/config.py')\" = 1 ] && grep -qx 'SIGNUP_ENABLED = True' '$IMP/config.py'"
+    sh -c "[ \"\$(grep -c '^# BEGIN settings imported by pda-import-config' '$IMP/config.py')\" = 1 ] && grep -qx 'SIGNUP_ENABLED = True' '$IMP/config.py'"
 check "import: config.py is still valid Python" \
     "$VPY" -I -c "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')" "$IMP/config.py"
 check "import: files stay 640 root:$APP_GROUP, backups written" \
-    sh -c "[ \"\$(stat -c '%a %U %G' '$IMP/secrets.env')\" = '640 root $APP_GROUP' ] && ls '$IMP'/secrets.env.before-docker-import.* >/dev/null"
+    sh -c "[ \"\$(stat -c '%a %U %G' '$IMP/secrets.env')\" = '640 root $APP_GROUP' ] && ls '$IMP'/secrets.env.before-import.* >/dev/null"
 check "import: secrets not shown on screen" \
     sh -c "! grep -Eq 'from-docker|abcdefghijklmnopqrstuu' '$T/import1.log' '$T/import2.log'"
 check "import: the real $CONF_DIR was not touched" \
-    sh -c "! ls '$CONF_DIR'/*.before-docker-import.* >/dev/null 2>&1"
+    sh -c "! ls '$CONF_DIR'/*.before-import.* >/dev/null 2>&1"
+
+# ---------------------------------------------------------------------------
+# 9c. pda-import-config with a manual installation: a systemd unit as in the
+#     upstream gunicorn + nginx example, and a configuration file derived
+#     from configs/development.py. The file must be parsed, never run.
+# ---------------------------------------------------------------------------
+
+OLD="$T/old-install"
+rm -rf "$OLD" "$T/executed"
+mkdir -p "$OLD/configs" "$OLD/powerdnsadmin" "$OLD/instance"
+cat > "$OLD/configs/production.py" <<EOF
+import os
+import urllib.parse
+
+SALT = '\$2b\$12\$abcdefghijklmnopqrstuu'
+SECRET_KEY = 'fedcba9876543210fedcba9876543210-xyzzy'
+BIND_ADDRESS = '0.0.0.0'
+PORT = 9191
+SERVER_EXTERNAL_SSL = os.getenv('SERVER_EXTERNAL_SSL', None)
+SQLA_DB_USER = 'pda'
+SQLA_DB_PASSWORD = 'p@ss:word-xyzzy'
+SQLA_DB_HOST = '127.0.0.1'
+SQLA_DB_NAME = 'pda'
+SQLALCHEMY_TRACK_MODIFICATIONS = True
+SESSION_TYPE = 'sqlalchemy'
+SQLALCHEMY_DATABASE_URI = 'mysql://{}:{}@{}/{}'.format(
+    urllib.parse.quote_plus(SQLA_DB_USER),
+    urllib.parse.quote_plus(SQLA_DB_PASSWORD),
+    SQLA_DB_HOST,
+    SQLA_DB_NAME
+)
+SAML_ENABLED = False
+LDAP_ENABLED = True
+TESTING = True
+open('$T/executed', 'w').write('the configuration file was run')
+if os.path.exists('/nonexistent'):
+    SIGNUP_ENABLED = True
+MAIL_SERVER = os.environ['PDA_TEST_MAIL_SERVER']
+EOF
+cat > "$T/old-unit.txt" <<EOF
+# $OLD/powerdns-admin.service
+[Unit]
+Description=PowerDNS-Admin
+Requires=powerdns-admin.socket
+
+[Service]
+Type=notify
+User=pdnsa
+Group=pdnsa
+WorkingDirectory=$OLD
+RuntimeDirectory=powerdns-admin
+ExecStart=/usr/local/bin/gunicorn --bind unix:/run/powerdns-admin/socket 'powerdnsadmin:create_app()'
+
+# $OLD/override.conf
+[Service]
+Environment="FLASK_CONF=../configs/production.py"
+Environment=PDA_TEST_MAIL_SERVER=mail.example.org
+
+# $OLD/powerdns-admin.socket
+[Socket]
+ListenStream=/run/powerdns-admin/socket
+EOF
+rm -rf "$IMP"; mkdir -p "$IMP"
+cp -a "$SECRETS" "$CONF_DIR/config.py" "$IMP/"
+IMP_SUMS_BEFORE="$(cd "$IMP" && sha256sum secrets.env config.py)"
+IMP_RC=0
+/usr/sbin/pda-import-config --dry-run --conf-dir "$IMP" --from-unit "$T/old-unit.txt" \
+    > "$T/import-host-dry.log" 2>&1 || IMP_RC=$?
+check "pda-import-config --from-unit --dry-run exits 0" test "$IMP_RC" -eq 0
+check "host dry run writes nothing" \
+    sh -c "[ \"\$(cd '$IMP' && sha256sum secrets.env config.py)\" = '$IMP_SUMS_BEFORE' ]"
+check "host dry run finds the file named by FLASK_CONF" \
+    grep -qF "$OLD/configs/production.py" "$T/import-host-dry.log"
+check "host dry run reports the old socket" \
+    grep -qF 'unix:/run/powerdns-admin/socket' "$T/import-host-dry.log"
+check "host dry run masks the secrets" \
+    sh -c "! grep -Eq 'xyzzy|abcdefghijklmnopqrstuu|p%40ss' '$T/import-host-dry.log'"
+check "host dry run reports the statements it did not run" \
+    grep -q 'statement not run' "$T/import-host-dry.log"
+IMP_RC=0
+/usr/sbin/pda-import-config --conf-dir "$IMP" --from-unit "$T/old-unit.txt" \
+    > "$T/import-host.log" 2>&1 || IMP_RC=$?
+if [[ $IMP_RC -eq 0 ]]; then
+    pass "pda-import-config --from-unit writes"
+else
+    cat "$T/import-host.log"
+    fail "pda-import-config --from-unit writes"
+fi
+check "configuration file was parsed, not run" test ! -e "$T/executed"
+check "host import: SECRET_KEY from the file" \
+    grep -qxF "SECRET_KEY='fedcba9876543210fedcba9876543210-xyzzy'" "$IMP/secrets.env"
+check "host import: SALT from the file" \
+    grep -qxF "SALT='\$2b\$12\$abcdefghijklmnopqrstuu'" "$IMP/secrets.env"
+check "host import: URI computed from .format() and quote_plus()" \
+    grep -qxF "SQLALCHEMY_DATABASE_URI='mysql://pda:p%40ss%3Aword-xyzzy@127.0.0.1/pda'" "$IMP/secrets.env"
+check "host import: LDAP_ENABLED = True in config.py" \
+    grep -qx 'LDAP_ENABLED = True' "$IMP/config.py"
+check "host import: os.environ[] resolved from the unit" \
+    grep -qx "MAIL_SERVER = 'mail.example.org'" "$IMP/config.py"
+check "host import: TESTING, BIND_ADDRESS, PORT and SQLA_DB_* not imported" \
+    sh -c "! sed -n '/^# BEGIN settings imported/,\$p' '$IMP/config.py' | grep -Eq '^(TESTING|BIND_ADDRESS|PORT|SQLA_DB_[A-Z]+)[[:space:]]*=' && ! grep -Eq '^(TESTING|BIND_ADDRESS|PORT|SQLA_DB_[A-Z]+)=' '$IMP/secrets.env'"
+check "host import: name set inside an if block not imported" \
+    sh -c "! grep -q '^SIGNUP_ENABLED = True' '$IMP/config.py'"
+check "host import: config.py is still valid Python" \
+    "$VPY" -I -c "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')" "$IMP/config.py"
+check "host import: secrets not shown on screen" \
+    sh -c "! grep -Eq 'xyzzy|abcdefghijklmnopqrstuu|p%40ss' '$T/import-host.log'"
+check "host import: the real $CONF_DIR was not touched" \
+    sh -c "! ls '$CONF_DIR'/*.before-import.* >/dev/null 2>&1"
+cat > "$OLD/configs/sqlite.py" <<'EOF'
+SECRET_KEY = 'short'
+SQLALCHEMY_DATABASE_URI = 'sqlite:///pdns.db'
+EOF
+touch "$OLD/instance/pdns.db"
+IMP_RC=0
+/usr/sbin/pda-import-config --dry-run --conf-dir "$IMP" --from-config "$OLD/configs/sqlite.py" \
+    > "$T/import-sqlite.log" 2>&1 || IMP_RC=$?
+check "SQLite dry run exits 0" test "$IMP_RC" -eq 0
+check "SQLite dry run finds the file in instance/" \
+    grep -qF "$OLD/instance/pdns.db: found" "$T/import-sqlite.log"
+check "SQLite dry run refuses a short SECRET_KEY" \
+    grep -q 'shorter than 32 characters' "$T/import-sqlite.log"
 
 # ---------------------------------------------------------------------------
 # 10. apt-get remove keeps data, configuration, secrets and user
@@ -685,7 +840,7 @@ check "after remove: package state is config-files" \
 check "after remove: $APP_DIR is gone" test ! -e "$APP_DIR"
 check "after remove: unit file is gone" test ! -e "$UNIT_FILE"
 check "after remove: administration tools are gone" \
-    sh -c "! ls /usr/sbin/powerdns-admin-init /usr/sbin/powerdns-admin-flask /usr/sbin/pda-import-docker-env /usr/lib/powerdns-admin >/dev/null 2>&1"
+    sh -c "! ls /usr/sbin/powerdns-admin-init /usr/sbin/powerdns-admin-flask /usr/sbin/pda-import-config /usr/sbin/pda-import-docker-env /usr/lib/powerdns-admin >/dev/null 2>&1"
 check "after remove: database kept" test -s "$DB_FILE"
 check "after remove: secrets kept" test -s "$SECRETS"
 check "after remove: initial password file kept" test -s "$PW_FILE"
