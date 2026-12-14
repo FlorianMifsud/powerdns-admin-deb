@@ -1,6 +1,6 @@
 # Moving a manual PowerDNS-Admin installation to the Debian/Ubuntu package
 
-> **Status: draft.** This guide has been written from the upstream documentation and reviewed, but the full procedure has not yet been run end to end by the maintainer. The Docker guide has. This note is removed once it has been verified.
+> **Verified on 2026-12-14** with package 2026.11.3-2 on Debian 13: an installation made by hand from the upstream pages (virtual environment, `configs/production.py`, the gunicorn socket unit and nginx, SQLite) was migrated by following this guide step by step. The existing account and API key kept working. The MySQL/MariaDB, PostgreSQL, Apache, uWSGI, mod_wsgi and supervisord variants are written from the upstream documentation and have not been run.
 
 This guide moves a PowerDNS-Admin installation made by hand from the
 upstream wiki (`git clone`, a Python virtual environment, a configuration
